@@ -229,6 +229,7 @@ snapshot_file_list() {
       training_plan/dataset_release.py training_plan/resolve_dataset.py \
       training_plan/prepare_dataset.py training_plan/prepare_dataset.sh \
       training_plan/sync_training_release.py training_plan/wandb_proxy.py \
+      training_plan/cuda_recovery.py \
       training_plan/training_jobs.json "${training_jobs_rel}"
   } | sort -zu
 }

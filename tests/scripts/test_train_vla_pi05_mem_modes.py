@@ -75,7 +75,8 @@ def test_previous_command_reference_requires_history_and_is_forwarded():
     assert result.returncode == 0, result.stderr
     flags = dict(arg.split("=", 1) for arg in shlex.split(result.stdout) if arg.startswith("--"))
     assert flags["--policy.ee_delta_reference"] == "previous_command"
-    result = dry_run("--ee-delta-reference=previous_command", "--z1-action-representation=ee_state_delta")
+    result = dry_run("--ee-delta-reference=previous_command", "--z1-action-representation=ee_state_delta",
+                     "--action-history-enabled=false")
     assert result.returncode != 0
     assert "requires action history" in result.stderr
 

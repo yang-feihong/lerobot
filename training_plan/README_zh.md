@@ -4,6 +4,11 @@
 维护在 `training_plan/artifacts.lock`，数据身份由发布物自身的 READY 凭据锁定。入口不读取隐藏的机器默认值，也不依赖
 远程工作区的未提交修改。
 
+后续新训练默认开启历史指令，以最后有效历史 EE 指令作为 delta 基准，
+`EE_SUPERVISION_SOURCE=recorded_action` 同时为未来监督与历史 EE 输入选择
+存储的 `action[5:14]`。旧 checkpoint 缺少该字段时仍按历史 `control_action`
+解释，普通 resume 不受新训练默认值影响。
+
 ## 数据配方与不可变发布
 
 任务用 `data_recipe` 选来源组合，用 `training_preset` 选监督矩阵，两者独立。
@@ -145,8 +150,15 @@ portable artifact 路径重写保留 JSON key 顺序；模型执行顺序另由�
 
 ### W&B 本地代理与私有反向隧道
 
+仅在训练机本地保留记录时，在该次任务的环境配置中设置 `WANDB_MODE=offline`，
+同时设置 `CLUSTER_WANDB_PROXY_ENABLED=false`。`launch.sh` 显式传递 W&B 模式，
+指标保存在远端输出目录的 `wandb/offline-run-*` 中，不自动同步云端。
+未配置模式时仍使用 online；直接入口也支持 `--wandb-mode=offline`。
+
 正式 `start/resume/fork` 在创建训练容器前自动调用 `wandb_proxy.py`，检查本地代理，
-建立本地 systemd 用户服务维护的 SSH 反向隧道，并实测远程 W&B API；失败则不启动训练。
+建立本地 systemd 用户服务维护的 SSH 反向隧道，并实测远程 W&B API 与对象存储
+`storage.googleapis.com`（匿名根路径通常返回 400）；不能只因 API 可达就判定文件上传可用。
+失败则不启动训练。
 `.env` 中 `CLUSTER_WANDB_PROXY_ENABLED=true` 启用，`CLUSTER_WANDB_PROXY_LOCAL_PORT=18000`
 是本地 HTTP CONNECT 代理，`CLUSTER_WANDB_PROXY_REMOTE_PORT=18001` 是每台远程的 loopback 监听端口。
 容器使用 host 网络并注入大小写 HTTP(S)_PROXY，localhost 绕过代理；HF 仍保持离线。
@@ -365,6 +377,14 @@ tokenizer 的逻辑 ID 与 SHA256，不把训练机器的绝对路径当作模�
 `training_plan/base_artifact_registry.json` 把这些 ID 映射到本机 `/data` 路径；拉到
 本地部署时则使用部署目录自己的 registry。加载前会校验实际文件内容，路径不同可以
 正常运行，内容不一致会明确失败。
+
+直接调用 `train_vla_pi05.sh` 新训或恢复时，也会自动使用该仓库的
+`training_plan/base_artifact_registry.json`，无需手工导出环境变量。
+`LEROBOT_ARTIFACT_REGISTRY` 仅用于显式选择其他机器的索引，指定无效路径时不会静默回退。
+恢复入口在创建数据集之前检查 checkpoint 所需基座的登记、文件路径和完整 SHA256，
+缺失或内容不一致立即失败；模型加载时的身份校验也继续保留。
+历史 `directory_tree` 身份覆盖目录内全部文件（包括隐藏文件与下载缓存）；
+迁移这类已锁定基座时不能自行排除子目录再沿用原 SHA256，也不能为恢复而修改 checkpoint 哈希。
 
 MEM-ViT 使用 LoRA 或 frozen 模式时，新 checkpoint 不再重复保存冻结的 MEM 基座权重；
 真正 full fine-tune MEM-ViT 时仍会保存已训练权重，避免丢失更新。没有
@@ -679,7 +699,8 @@ bash training_plan/cluster.sh status
 ```
 
 `prepare` 会生成带内容哈希的只读版本标识，传输当前工作区内所有已跟踪文件，
-以及本目录的正式编排脚本。训练采用“一任务一容器”，训练进程是容器主进程，
+以及本目录的正式编排脚本。训练采用“一任务一容器”，前台恢复入口是容器主进程，
+统一托管训练 worker 组；
 不使用云平台上不生效的 `docker exec`。容器入口会等待训练结束，并在容器停止时
 把终止信号转发给完整训练进程组，Docker会保留120秒的优雅退出窗口；普通手工
 入口仍保持原有后台启动语义。
@@ -692,6 +713,34 @@ bash training_plan/cluster.sh status
 正式镜像、挂载点、代码快照、任务映射和入口参数，但不会载入模型或启动训练。
 `resume-dry-run-plan` 还会逐项读取真实的最新完整 checkpoint，验证优化器状态、原
 W&B `run_id`、`resume="must"` 参数，以及续训时不会被入口默认值改写训练总步数。
+
+## CUDA 故障自动恢复
+
+正式前台容器入口（`LEROBOT_TRAIN_FOREGROUND=true`）默认启用进程级恢复，
+`TRAIN_CUDA_MAX_NO_PROGRESS_RESTARTS=3`、`TRAIN_CUDA_RETRY_DELAY_SECONDS=60`；设次数为 `0` 关闭。
+普通手工后台启动仍保留原语义，不启用这个前台 supervisor。
+
+只有日志明确出现 CUDA illegal instruction、illegal memory access、unspecified launch
+failure 或 device-side assert，才允许整组退出后重建全部 worker；不在受损 CUDA 上下文中
+重试算子，不保存故障后的内存状态，也不自动换 GPU、改卡数或执行 GPU reset。
+OOM、配置/数据错误、普通 NCCL timeout 不在自动恢复白名单中。人工停止、正常完成不重启。
+不限制训练全过程的累计重启次数。只有反复停在同一完整 checkpoint、没有持久化进展时，
+才使用上述连续无进展重试预算（默认 3 次）；提交更新的完整 checkpoint 后预算重置。
+日志步数上涨但尚未保存完整 checkpoint 不算持久化进展；恢复点倒退时停止并保留现场。
+旧 worker 组无法清理时拒绝并行启动。
+
+恢复只读取本 run 的 `checkpoints/last` 提交点，忽略更新的未提交目录；该提交点若已损坏，
+就停止并保留现场，不静默回退到更早目录，以免旧状态与新目录混杂、影响后续滚动清理。
+校验 step、W&B 身份、必需配置/processor/metadata、模型与 optimizer/RNG safetensors 的
+头部和文件长度；这不是张量内容 SHA 校验，原训练入口仍负责
+基座指纹和训练契约验收。缺少完整恢复点就停止，绝不从 0 开始或删除 checkpoint。
+若显式原地更新了数据/监督，至少须先保存一个更新后的 checkpoint，才能自动恢复，
+避免回退至旧训练目标。显式总步数、GPU/端口/batch、W&B mode 保留，其余配置继承 checkpoint。
+
+恢复器位于 CUDA 进程之外，使用同一代码快照、优化器、scheduler、RNG 和 W&B run ID；
+`cuda_recovery_events.jsonl` 保存失败日志路径、恢复点和次数。单 run 有排他锁，防止重复恢复器。
+历史源码快照和已经运行的进程不会被本地代码修改自动替换，需在其下一次启动时接入。
+GPU 致命错误若发生在 checkpoint 保存中会直接上抛，交给进程级恢复，不进入写盘重试循环。
 
 ## Reset 目标选择（front / middle / back）
 

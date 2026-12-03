@@ -12,6 +12,13 @@ spec.loader.exec_module(proxy)
 
 
 class ProxyTests(unittest.TestCase):
+    def test_probe_checks_api_and_object_storage_through_private_proxy(self):
+        remote = proxy.probe_command(Path("/config"), "wholebody_5", 18001)[-1]
+        self.assertIn("https://api.wandb.ai/graphql", remote)
+        self.assertIn("https://storage.googleapis.com", remote)
+        self.assertEqual(remote.count("--proxy http://127.0.0.1:18001"), 2)
+        self.assertIn('case "$storage_status" in 200|400|403|404)', remote)
+
     def test_private_forward_and_liveness(self):
         command = proxy.tunnel_command(Path("/config"), "wholebody_5", 18000, 18001)
         self.assertIn("127.0.0.1:18001:127.0.0.1:18000", command)

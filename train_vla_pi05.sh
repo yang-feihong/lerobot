@@ -6,6 +6,8 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$repo_root"
 vla_storage_root="${VLA_STORAGE_ROOT:-/data}"
+# Direct starts/resumes use the same local artifact map as the plan launcher.
+export LEROBOT_ARTIFACT_REGISTRY="${LEROBOT_ARTIFACT_REGISTRY:-$repo_root/training_plan/base_artifact_registry.json}"
 
 # =========================
 # User configuration
@@ -40,7 +42,7 @@ predict_task_complete="false"
 predict_task_blocked="false"
 discrete_action_training_mode="continuous_flow" # "continuous_flow" or "structured_temporal"
 ee_target_dataset_semantics="joint_control_inactive_interpolated"
-ee_supervision_source="control_action"
+ee_supervision_source="recorded_action" # New runs: stored action[5:14], shared by targets/history.
 ee_supervision_source_explicit=false
 ee_delta_reference="previous_command" # New runs: last valid model-visible command, not feedback.
 ee_delta_supervision_mode="all" # "active_only" or "all"
@@ -167,6 +169,7 @@ keep_last_checkpoints="2"
 keep_checkpoint_every_n_steps="10000"
 wandb_project="b2-z1-vla"
 wandb_enable="true"
+wandb_mode=""
 
 output_root="$vla_storage_root/models/trained/pi05"
 
@@ -287,7 +290,6 @@ case "$action_semantics_profile" in
     predict_task_complete="false"
     discrete_action_training_mode="continuous_flow"
     ee_target_dataset_semantics="joint_control_inactive_interpolated"
-    ee_supervision_source="control_action"
     ee_delta_supervision_mode="all"
     gripper_target_representation="continuous_position"
     action_loss_schema="uniform_valid"
@@ -300,7 +302,6 @@ case "$action_semantics_profile" in
     predict_task_complete="false"
     discrete_action_training_mode="continuous_flow"
     ee_target_dataset_semantics="joint_control_inactive_interpolated"
-    ee_supervision_source="control_action"
     ee_delta_supervision_mode="all"
     gripper_target_representation="continuous_position"
     action_loss_schema="group_balanced_v2"
@@ -442,6 +443,7 @@ while (( $# > 0 )); do
     --output-root=*) output_root_override="${1#*=}" ;;
     --wandb-project=*) wandb_project_override="${1#*=}" ;;
     --wandb-enable=*) wandb_enable="${1#*=}" ;;
+    --wandb-mode=*) wandb_mode="${1#*=}" ;;
     --resume-checkpoint=*) resume_checkpoint="${1#*=}" ;;
     --resume-with-updated-dataset=*) resume_with_updated_dataset="${1#*=}" ;;
     --resume-with-updated-training-objective=*) resume_with_updated_training_objective="${1#*=}" ;;
@@ -710,6 +712,18 @@ if [[ -n "$resume_checkpoint" ]]; then
   if [[ ! -f "$resume_config" ]]; then
     echo "Resume train config not found: $resume_config" >&2
     exit 1
+  fi
+  if [[ -f "$resume_checkpoint/pretrained_model/base_artifacts.json" ]]; then
+    # Reject missing or changed bases before expensive dataset initialization.
+    artifact_python="${LEROBOT_RUNTIME_BIN:+$LEROBOT_RUNTIME_BIN/python}"
+    artifact_python="${artifact_python:-python3}"
+    PYTHONPATH="${repo_root}/src${PYTHONPATH:+:${PYTHONPATH}}" "$artifact_python" - "$resume_checkpoint/pretrained_model" <<'PY_ARTIFACT_PREFLIGHT'
+import sys
+
+from lerobot.policies.base_artifacts import resolve_checkpoint_bases
+
+resolve_checkpoint_bases(sys.argv[1])
+PY_ARTIFACT_PREFLIGHT
   fi
   output_dir="$(dirname "$(dirname "$resume_checkpoint")")"
   job_name="$(basename "$output_dir")"
@@ -1160,6 +1174,13 @@ train_args=(
   --wandb.disable_artifact=true
 )
 
+if [[ -n "$wandb_mode" ]]; then
+  case "$wandb_mode" in
+    online|offline|disabled) train_args+=(--wandb.mode="$wandb_mode") ;;
+    *) echo "Invalid --wandb-mode: $wandb_mode" >&2; exit 2 ;;
+  esac
+fi
+
 # An in-place resume restores its training horizon from train_config.json.
 # Only an explicit --steps argument may extend or shorten that horizon; the
 # script's start-mode default must never silently replace the saved value.
@@ -1176,6 +1197,21 @@ elif [[ "$dry_run" != "false" ]]; then
   echo "--dry-run must be true or false, got $dry_run" >&2
   exit 2
 fi
+
+if [[ ! "${TRAIN_CUDA_MAX_NO_PROGRESS_RESTARTS:-3}" =~ ^(0|[1-9][0-9]*)$ || ! "${TRAIN_CUDA_RETRY_DELAY_SECONDS:-60}" =~ ^(0|[1-9][0-9]*)$ ]] || (( ${TRAIN_CUDA_RETRY_DELAY_SECONDS:-60} > 86400 )); then
+  echo "CUDA recovery settings require a nonnegative no-progress restart count and an integer delay in [0,86400]." >&2
+  exit 2
+fi
+if [[ "${LEROBOT_TRAIN_FOREGROUND:-false}" == "true" && "${LEROBOT_CUDA_RECOVERY_CHILD:-0}" != "1" && "${TRAIN_CUDA_MAX_NO_PROGRESS_RESTARTS:-3}" != "0" ]]; then
+  [[ -f "$repo_root/training_plan/cuda_recovery.py" ]] || { echo "Missing CUDA recovery entrypoint." >&2; exit 2; }
+  if [[ -n "$runtime_bin" ]]; then recovery_python="$runtime_bin/python"; else recovery_python="python3"; fi
+  command -v "$recovery_python" >/dev/null || { echo "Missing CUDA recovery Python." >&2; exit 2; }
+  minimum_recovery_step=0
+  if [[ -n "$resume_checkpoint" && -z "$resume_new_run_name" && ( "$resume_with_updated_dataset" == "true" || "$resume_with_updated_training_objective" == "true" ) ]]; then
+    minimum_recovery_step="$("$recovery_python" -c 'import json,sys; print(json.load(open(sys.argv[1]))["step"]+1)' "$resume_checkpoint/training_state/training_step.json")"
+  fi
+fi
+case "${LEROBOT_TRAIN_FOREGROUND:-false}" in true|false) ;; *) echo "LEROBOT_TRAIN_FOREGROUND must be true or false." >&2; exit 2 ;; esac
 
 if (( num_gpus > 1 )); then
   if [[ -n "$runtime_bin" ]]; then
@@ -1299,6 +1335,28 @@ echo "Output:           $output_dir"
 echo "Watch:            tail -f '$log_file'"
 
 if [[ "${LEROBOT_TRAIN_FOREGROUND:-false}" == "true" ]]; then
+  if [[ "${LEROBOT_CUDA_RECOVERY_CHILD:-0}" != "1" && "${TRAIN_CUDA_MAX_NO_PROGRESS_RESTARTS:-3}" != "0" ]]; then
+    recovery_args=(
+      --run-dir "$output_dir" --entrypoint "$repo_root/train_vla_pi05.sh"
+      --initial-pid "$pid" --initial-log "$log_file"
+      --max-no-progress-restarts "${TRAIN_CUDA_MAX_NO_PROGRESS_RESTARTS:-3}"
+      --retry-delay "${TRAIN_CUDA_RETRY_DELAY_SECONDS:-60}"
+      --minimum-checkpoint-step "$minimum_recovery_step"
+      --resume-arg="--gpu-id=$gpu_ids" --resume-arg="--main-process-port=$main_process_port"
+      --resume-arg="--batch-size-per-gpu=$batch_size_per_gpu"
+      --resume-arg="--global-batch-size=$global_batch_size"
+      --resume-arg="--seed=$seed" --resume-arg="--num-workers=$num_workers"
+      --resume-arg="--log-freq=$log_freq" --resume-arg="--eval-steps=$eval_steps"
+      --resume-arg="--max-eval-samples=$max_eval_samples"
+      --resume-arg="--physical-eval-samples=$physical_eval_samples"
+      --resume-arg="--save-freq=$save_freq" --resume-arg="--keep-last-checkpoints=$keep_last_checkpoints"
+      --resume-arg="--keep-checkpoint-every-n-steps=$keep_checkpoint_every_n_steps"
+      --resume-arg="--wandb-enable=$wandb_enable" --resume-arg="--wandb-project=$wandb_project"
+    )
+    [[ -z "$wandb_mode" ]] || recovery_args+=(--resume-arg="--wandb-mode=$wandb_mode")
+    [[ "$steps_explicit" != "true" ]] || recovery_args+=(--resume-arg="--steps=$steps")
+    exec "$recovery_python" "$repo_root/training_plan/cuda_recovery.py" "${recovery_args[@]}"
+  fi
   terminate_training() {
     trap - TERM INT HUP
     kill -TERM -- "-${pid}" 2>/dev/null || true

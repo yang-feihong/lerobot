@@ -38,6 +38,7 @@ def test_direct_new_training_defaults_are_task_independent_and_valid(tmp_path, d
     args = policy_arguments(result.stdout)
     assert args["action_history_enabled"] == "true"
     assert args["ee_delta_reference"] == "previous_command"
+    assert args["ee_supervision_source"] == "recorded_action"
     assert args["state_action_encoding"] == "continuous"
     assert args["z1_action_representation"] == "ee_state_delta"
     assert args["history_pause_max_steps"] == "0"
@@ -78,20 +79,22 @@ def test_resume_does_not_pass_fresh_history_or_reference_defaults(tmp_path):
     assert "action_history_enabled" not in args
     assert "ee_delta_reference" not in args
     assert "state_action_encoding" not in args
+    assert "ee_supervision_source" not in args
     assert f"--config_path={saved}" in shlex.split(result.stdout)
     assert saved.read_text() == original
 
 
 def test_plan_environment_and_missing_variable_fallbacks_agree():
     result = subprocess.run(
-        ["bash", "-c", 'source "$1"; printf "%s %s" "$ACTION_HISTORY_ENABLED" "$EE_DELTA_REFERENCE"',
+        ["bash", "-c", 'source "$1"; printf "%s %s %s" "$ACTION_HISTORY_ENABLED" "$EE_DELTA_REFERENCE" "$EE_SUPERVISION_SOURCE"',
          "bash", str(ROOT / "training_plan/.env")],
         text=True, capture_output=True, check=True,
     )
-    assert result.stdout == "true previous_command"
+    assert result.stdout == "true previous_command recorded_action"
     launch = (ROOT / "training_plan/launch.sh").read_text()
     assert '--action-history-enabled="${ACTION_HISTORY_ENABLED:-true}"' in launch
     assert '--ee-delta-reference="${EE_DELTA_REFERENCE:-previous_command}"' in launch
+    assert '--ee-supervision-source="${EE_SUPERVISION_SOURCE:-recorded_action}"' in launch
 
 
 def test_missing_fields_in_historical_policy_keep_legacy_interpretation():
@@ -100,3 +103,15 @@ def test_missing_fields_in_historical_policy_keep_legacy_interpretation():
     config = PI05Config(device="cpu")
     assert not config.action_history_enabled
     assert config.ee_delta_reference == "current_state"
+    assert config.ee_supervision_source == "control_action"
+
+
+@pytest.mark.parametrize("profile", ["joint_control_ee_v1", "joint_control_arm_mode_v2", "custom"])
+def test_profiles_default_to_recorded_actions_but_allow_explicit_control_source(tmp_path, profile):
+    result = dry_run(tmp_path, f"--action-semantics-profile={profile}")
+    assert result.returncode == 0, result.stderr
+    assert policy_arguments(result.stdout)["ee_supervision_source"] == "recorded_action"
+    result = dry_run(tmp_path, f"--action-semantics-profile={profile}",
+                     "--ee-supervision-source=control_action")
+    assert result.returncode == 0, result.stderr
+    assert policy_arguments(result.stdout)["ee_supervision_source"] == "control_action"

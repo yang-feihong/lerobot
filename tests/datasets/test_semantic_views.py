@@ -266,7 +266,7 @@ def test_rejects_non_hold_counterfactual(tmp_path):
         )
 
 
-@pytest.mark.parametrize("source", ["physical_stage_tail", "last_stage_base_motion_end", "final_arm_inactive_tail"])
+@pytest.mark.parametrize("source", ["physical_stage_tail", "last_stage_base_motion_end", "final_arm_inactive_tail", "last_base_motion_ended"])
 def test_physical_stage_tail_uses_explicit_boundary_not_recorded_column(tmp_path, source):
     view = {"intent_id": "go", "status": "active", "action_supervision": "demonstrated",
             "frame_start": 0, "frame_stop": 10, "completion_frame": 2,

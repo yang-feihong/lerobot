@@ -31,6 +31,7 @@ VALID_STATUS = {"active", "complete", "blocked"}
 VALID_ACTION_SUPERVISION = {"demonstrated", "hold"}
 EXPLICIT_COMPLETION_SOURCES = {
     "physical_stage_tail", "last_stage_base_motion_end", "final_arm_inactive_tail",
+    "last_base_motion_ended",  # Simulation adapter's shared base-motion completion rule.
 }
 
 

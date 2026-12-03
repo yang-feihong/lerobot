@@ -17,7 +17,6 @@ source "${env_file}"
 # shellcheck disable=SC1090
 source "${artifacts_lock}"
 set +a
-export LEROBOT_ARTIFACT_REGISTRY="${LEROBOT_ARTIFACT_REGISTRY:-${plan_dir}/base_artifact_registry.json}"
 
 required=(
   VLA_STORAGE_ROOT BASE_POLICY
@@ -197,7 +196,7 @@ common_args=(
   --b2-action-representation="${B2_ACTION_REPRESENTATION}"
   --model-ee-frame="${MODEL_EE_FRAME:-}"
   --z1-action-representation="${Z1_ACTION_REPRESENTATION}"
-  --ee-supervision-source="${EE_SUPERVISION_SOURCE:-control_action}"
+  --ee-supervision-source="${EE_SUPERVISION_SOURCE:-recorded_action}"
   --ee-delta-reference="${EE_DELTA_REFERENCE:-previous_command}"
   --action-semantics-profile="${ACTION_SEMANTICS_PROFILE}"
   --action-loss-schema="${ACTION_LOSS_SCHEMA}"
@@ -216,6 +215,7 @@ common_args=(
   --interior-static-weight="${INTERIOR_STATIC_WEIGHT}"
   --terminal-static-weight="${TERMINAL_STATIC_WEIGHT}"
   --wandb-project="${WANDB_PROJECT}"
+  --wandb-mode="${WANDB_MODE:-online}"
   --output-root="${OUTPUT_ROOT}"
   "${memory_args[@]}"
 )

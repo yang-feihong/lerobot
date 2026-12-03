@@ -33,12 +33,21 @@ def probe_command(config, host, remote_port):
         "--header", "Content-Type: application/json", "--data", '{"query":"{ __typename }"}',
         "--output", "/dev/null", "https://api.wandb.ai/graphql",
     ])
+    storage_curl = shlex.join([
+        "curl", "--silent", "--show-error", "--max-time", "15",
+        "--noproxy", "", "--proxy", f"http://127.0.0.1:{remote_port}",
+        "--head", "--output", "/dev/null", "--write-out", "%{http_code}",
+        "https://storage.googleapis.com",
+    ])
     # A server configured with GatewayPorts=yes can override SSH's requested bind.
     listener = f"127.0.0.1:{remote_port}"
     remote = (
         f"listeners=$(ss -H -ltn 'sport = :{remote_port}' | awk '{{print $4}}'); "
         f'if test -n "$listeners" && test "$listeners" != {listener}; then exit 77; fi; '
-        f'test "$listeners" = {listener} && {curl}'
+        f'test "$listeners" = {listener} && {curl} && '
+        f'storage_status=$({storage_curl}) && '
+        # Anonymous GCS root requests normally return 400, not 2xx.
+        'case "$storage_status" in 200|400|403|404) ;; *) exit 1 ;; esac'
     )
     return ["ssh", "-F", str(config), "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host, remote]
 

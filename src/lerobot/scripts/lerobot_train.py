@@ -126,7 +126,7 @@ def _run_checkpoint_save_with_retry(
     retry_interval_s: float = CHECKPOINT_SAVE_RETRY_INTERVAL_S,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> None:
-    """Run a complete checkpoint write, retrying forever after failures.
+    """Run a complete checkpoint write, retrying non-CUDA failures indefinitely.
 
     The numbered checkpoint directory is treated as an incomplete transaction
     until ``save_once`` returns.  A failed attempt is removed before retrying so
@@ -136,6 +136,7 @@ def _run_checkpoint_save_with_retry(
 
     ``Exception`` is deliberately caught instead of ``BaseException`` so an
     operator can still terminate training with KeyboardInterrupt/SystemExit.
+    Fatal CUDA runtime errors escape to the process-level recovery supervisor.
     """
     attempt = 1
     while True:
@@ -158,7 +159,11 @@ def _run_checkpoint_save_with_retry(
                     checkpoint_dir,
                 )
             return
-        except Exception:
+        except Exception as error:
+            # A poisoned CUDA context cannot serialize safely. Leave the incomplete
+            # directory uncommitted and let the process supervisor load the previous ckpt.
+            if isinstance(error, RuntimeError) and "CUDA error:" in str(error):
+                raise
             logging.exception(
                 "Checkpoint save attempt %d failed for %s; retrying in %.0f seconds with no retry limit",
                 attempt,
