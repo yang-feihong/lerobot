@@ -44,6 +44,7 @@ from lerobot.policies.rtc import RTCConfig
 from lerobot.processor import NormalizerProcessorStep, UnnormalizerProcessorStep
 from lerobot.scripts.pi05_image_inputs import ImageTensorCache, images_are_unchanged
 from lerobot.scripts.pi05_cpu_images import rgb_window
+from lerobot.scripts.pi05_ready_input import LatestReadyInput
 from lerobot.scripts.pi05_npz import dump_action_arrays, open_arrays
 from lerobot.scripts.pi05_array_wire import MAGIC as ARRAY_MAGIC, FORMAT as ARRAY_FORMAT
 from lerobot.scripts.pi05_array_wire import CONTENT_TYPE as ARRAY_CONTENT_TYPE, dump_arrays as encode_wire
@@ -841,7 +842,11 @@ class FlatImageHistory:
 
 def _image_output_fields(history):
     if isinstance(history, FlatImageHistory):
-        return dict(model_input_sha256=np.asarray(history.input_sha256))
+        base=int(history.data['base_capture_ns'][-1])
+        wrist=int(history.data['wrist_capture_ns'][-1])
+        return dict(model_input_sha256=np.asarray(history.input_sha256),
+            source_base_capture_ns=np.int64(base),source_wrist_capture_ns=np.int64(wrist),
+            source_reference_ns=np.int64((base+wrist)//2))
     return dict(model_image_history=np.frombuffer(history or b"", dtype=np.uint8))
 
 
@@ -889,9 +894,8 @@ def decode_observation_packet(payload: bytes, max_state_dim: int = 4096, *, deco
         active_sequence = int(packet["active_sequence"].item())
         active_index = int(packet["active_index"].item())
         delay_steps = int(packet["rtc_inference_delay_steps"].item())
-        source_rate = float(packet["source_steps_per_wall_second"].item())
-        if delay_steps < 0 or not math.isfinite(source_rate) or source_rate <= 0:
-            raise ValueError("Invalid adapter-supplied RTC delay/source rate")
+        if delay_steps < 0:
+            raise ValueError("Invalid runtime-supplied RTC delay")
         scheduling_mode = str(packet["chunk_scheduling_mode"].item()) if "chunk_scheduling_mode" in packet else None
         if scheduling_mode is not None and scheduling_mode not in CHUNK_SCHEDULING_MODES:
             raise ValueError("Invalid request scheduling mode")
@@ -952,7 +956,10 @@ def decode_observation_packet(payload: bytes, max_state_dim: int = 4096, *, deco
             prepared_action_history_feature_is_pad=np.asarray(packet["model_action_history_feature_is_pad"])
             if "model_action_history_feature_is_pad" in packet else None,
             inference_delay_steps=delay_steps,
-            source_steps_per_wall_second=source_rate,
+            rtc_reference_sequence=int(packet['rtc_reference_sequence']),
+            request_id=int(packet['request_id']),
+            rtc_reference_offset=int(packet['rtc_reference_offset']),
+            rtc_execution_horizon=int(packet['rtc_execution_horizon']),
             diagnostic_flow_seed=(
                 int(packet["diagnostic_flow_seed"].item()) if "diagnostic_flow_seed" in packet else None
             ),
@@ -971,6 +978,7 @@ def action_packet_values(record: ActionRecord) -> dict[str, np.ndarray]:
         **_image_output_fields(record.model_image_history),
         protocol_version=np.asarray(PROTOCOL_VERSION, dtype=np.int64),
         sequence=np.asarray(record.sequence, dtype=np.int64),
+        request_id=np.int64(record.request_id),
         source_step=np.asarray(record.source_step, dtype=np.int64),
         inference_seconds=np.asarray(record.inference_seconds, dtype=np.float64),
         action_names=np.asarray(record.action_names, dtype=np.str_),
@@ -994,6 +1002,12 @@ def action_packet_values(record: ActionRecord) -> dict[str, np.ndarray]:
         inference_started_ns=np.asarray(record.inference_started_ns, dtype=np.int64),
         inference_finished_ns=np.asarray(record.inference_finished_ns, dtype=np.int64),
         observation_received_ns=np.asarray(record.observation_received_ns, dtype=np.int64),
+        input_prepare_started_ns=np.asarray(record.input_prepare_started_ns, dtype=np.int64),
+        input_prepare_finished_ns=np.asarray(record.input_prepare_finished_ns, dtype=np.int64),
+        input_selected_ns=np.asarray(record.input_selected_ns, dtype=np.int64),
+        rtc_reference_sequence=np.int64(record.rtc_reference_sequence),
+        rtc_reference_source_step=np.int64(record.rtc_reference_source_step),
+        rtc_reference_offset=np.int64(record.rtc_reference_offset),
         preprocess_seconds=np.asarray(record.preprocess_seconds, dtype=np.float64),
         predict_seconds=np.asarray(record.predict_seconds, dtype=np.float64),
         postprocess_seconds=np.asarray(record.postprocess_seconds, dtype=np.float64),
@@ -1003,7 +1017,6 @@ def action_packet_values(record: ActionRecord) -> dict[str, np.ndarray]:
         velocity_smoothing_transition_step=np.asarray(
             record.velocity_smoothing_transition_step, dtype=np.int64
         ),
-        sim_steps_per_wall_second=np.asarray(record.sim_steps_per_wall_second, dtype=np.float64),
     )
 
 
@@ -1044,7 +1057,6 @@ class ObservationPacket:
     prepared_action_history: np.ndarray | None
     prepared_action_history_is_pad: np.ndarray | None
     inference_delay_steps: int
-    source_steps_per_wall_second: float
     # Optional and intentionally absent from production packets. It lets
     # open-loop counterfactuals reuse identical flow noise, so a modality swap
     # is not confounded by a fresh stochastic sample.
@@ -1054,6 +1066,10 @@ class ObservationPacket:
     scheduling_mode: str | None = None
     prepared_action_history_feature_is_pad: np.ndarray | None = None
     decoded_images: MappingProxyType | None = None
+    rtc_reference_sequence: int = -1
+    rtc_reference_offset: int = 0
+    rtc_execution_horizon: int = 0
+    request_id: int = -1
 
 
 @dataclass(frozen=True)
@@ -1082,11 +1098,17 @@ class ActionRecord:
     observation_received_ns: int
     inference_delay_steps: int
     velocity_smoothing_transition_step: int
-    sim_steps_per_wall_second: float
     rtc_mode: str = "inference"
     rtc_conditioning_delay_steps: int = 0
+    input_prepare_started_ns: int = 0
+    input_prepare_finished_ns: int = 0
+    input_selected_ns: int = 0
+    rtc_reference_sequence: int = -1
+    rtc_reference_source_step: int = -1
+    rtc_reference_offset: int = -1
     model_image_history: bytes | FlatImageHistory | None = None
     reset_preset_catalog: list[dict] | None = None
+    request_id: int = -1
 
 
 class _RecordedImageBatch(dict):
@@ -1266,17 +1288,22 @@ class RolloutRecorder:
                 inference_seconds=np.asarray(record.inference_seconds),
                 inference_started_ns=np.asarray(record.inference_started_ns),
                 inference_finished_ns=np.asarray(record.inference_finished_ns),
+                input_prepare_started_ns=np.asarray(record.input_prepare_started_ns),
+                input_prepare_finished_ns=np.asarray(record.input_prepare_finished_ns),
+                input_selected_ns=np.asarray(record.input_selected_ns),
                 inference_delay_steps=np.asarray(record.inference_delay_steps),
                 rtc_mode=np.asarray(record.rtc_mode),
                 rtc_conditioning_delay_steps=np.asarray(record.rtc_conditioning_delay_steps),
                 velocity_smoothing_transition_step=np.asarray(record.velocity_smoothing_transition_step),
-                sim_steps_per_wall_second=np.asarray(record.sim_steps_per_wall_second),
             )
         self.event(
             "inference_finished",
             sequence=record.sequence,
             source_step=record.source_step,
             queue_ms=(record.inference_started_ns - record.observation_received_ns) / 1e6,
+            input_prepare_ms=(record.input_prepare_finished_ns-record.input_prepare_started_ns)/1e6,
+            ready_wait_ms=(record.input_selected_ns-record.input_prepare_finished_ns)/1e6
+                if record.input_prepare_finished_ns else None,
             preprocess_ms=record.preprocess_seconds * 1000.0,
             predict_ms=record.predict_seconds * 1000.0,
             postprocess_ms=record.postprocess_seconds * 1000.0,
@@ -1289,7 +1316,6 @@ class RolloutRecorder:
             ee_anchor_kind=record.ee_anchor_kind,
             ee_anchor=record.ee_anchor.tolist(),
             velocity_smoothing_transition_step=record.velocity_smoothing_transition_step,
-            sim_steps_per_wall_second=record.sim_steps_per_wall_second,
         )
 
 
@@ -1429,8 +1455,8 @@ class AsyncRTCPolicy:
         self.mem_image_num_frames = int(config.mem_vit_num_frames) if self.mem_enabled else 1
         self._image_inputs = (
             ImageTensorCache(self.camera_keys, self.mem_image_num_frames, tuple(config.image_resolution),
-                             self.device, partial(_decode_jpeg_window, writable=False), resize_with_pad_torch)
-            if self.device.type == "cuda" and images_are_unchanged(self.preprocessor) else None
+                             torch.device("cpu"), partial(_decode_jpeg_window, writable=False), resize_with_pad_torch)
+            if images_are_unchanged(self.preprocessor) else None
         )
         self.mem_image_interval_ns = max(1, round(float(config.mem_vit_frame_interval_seconds or 0.0) * 1e9))
         self.continuous_state_enabled = config.state_action_encoding == "continuous"
@@ -1461,6 +1487,8 @@ class AsyncRTCPolicy:
             self.action_history_names = tuple(self.source_action_names[i] for i in self.action_history_indices)
         self._mailbox_condition = Condition()
         self._model_lock = Lock()
+        self._preparation_lock = Lock()
+        self._input_pipeline = LatestReadyInput(self._prepare_input)
         self._request_gate = Lock()
         self._mailbox: ObservationPacket | None = None
         self._mailbox_version = 0
@@ -1566,6 +1594,7 @@ class AsyncRTCPolicy:
         with self._mailbox_condition:
             self._mailbox = None
             self._last_inferred_version = self._mailbox_version
+            self._input_pipeline.reset()
         with self._records_lock:
             self._records.clear()
             self._latest_record = None
@@ -1620,7 +1649,7 @@ class AsyncRTCPolicy:
 
         validate_selector_checkpoint(policy_path, config.action_predict_reset_preset)
         adapter_state = load_peft_weights(str(policy_path), device="cpu")
-        with self._model_lock:
+        with self._model_lock, self._preparation_lock:
             load_result = set_peft_model_state_dict(
                 self.policy,
                 adapter_state,
@@ -1633,8 +1662,8 @@ class AsyncRTCPolicy:
             self.preprocessor = preprocessor
             self._image_inputs = (
                 ImageTensorCache(self.camera_keys, self.mem_image_num_frames, tuple(config.image_resolution),
-                                 self.device, partial(_decode_jpeg_window, writable=False), resize_with_pad_torch)
-                if self.device.type == "cuda" and images_are_unchanged(preprocessor) else None
+                                 torch.device("cpu"), partial(_decode_jpeg_window, writable=False), resize_with_pad_torch)
+                if images_are_unchanged(preprocessor) else None
             )
             self.postprocessor = postprocessor
             self._action_unnormalizer = action_unnormalizer
@@ -1667,6 +1696,7 @@ class AsyncRTCPolicy:
 
     def start(self) -> None:
         self._warmup_requested.set()
+        self._input_pipeline.start()
         self._worker.start()
         self._wait_for_worker_warmup()
 
@@ -1742,6 +1772,7 @@ class AsyncRTCPolicy:
                     conditioning = {
                         "inference_delay": warmup_delay,
                         "prev_chunk_left_over": rtc_prefix,
+                        "execution_horizon": 0 if rtc_prefix is None else rtc_prefix.shape[1],
                     }
                 actions = self.policy.predict_action_chunk(batch, **conditioning)
                 if warmup_index == 0 and self.chunk_scheduling_mode == "RTC" and self._warmup_inferences > 1:
@@ -1760,6 +1791,7 @@ class AsyncRTCPolicy:
                         batch,
                         inference_delay=0,
                         prev_chunk_left_over=None,
+                        execution_horizon=0,
                     )
                     self.postprocessor(actions).detach().cpu()
                     prefix = self._warmup_rtc_prefix(actions)
@@ -1769,6 +1801,7 @@ class AsyncRTCPolicy:
                             min(1, self.training_rtc_max_delay) if self.rtc_config.mode == "training" else 0
                         ),
                         prev_chunk_left_over=prefix,
+                        execution_horizon=prefix.shape[1],
                     )
                     self.postprocessor(actions).detach().cpu()
                     completed += 2
@@ -1797,6 +1830,7 @@ class AsyncRTCPolicy:
 
     def stop(self) -> None:
         self._stop.set()
+        self._input_pipeline.close()
         with self._records_lock:
             self._records_lock.notify_all()
         with self._mailbox_condition:
@@ -1808,7 +1842,8 @@ class AsyncRTCPolicy:
         if self.stop_on_model_task_complete and packet.active_sequence >= 0 and packet.active_index > 0:
             with self._records_lock:
                 active_record = self._records.get(packet.active_sequence)
-            if active_record is not None and "task_complete" in active_record.action_names:
+            if (active_record is not None and active_record.control_epoch==packet.control_epoch
+                    and "task_complete" in active_record.action_names):
                 complete_index = active_record.action_names.index("task_complete")
                 executed_count = min(packet.active_index, len(active_record.processed))
                 if bool((active_record.processed[:executed_count, complete_index] > 0.5).any()):
@@ -1818,20 +1853,29 @@ class AsyncRTCPolicy:
             if epoch_reset:
                 self._task_complete_latched = False
                 self._mailbox = None
+                self._input_pipeline.reset()
             if executed_completion:
                 self._task_complete_latched = True
-            self._control_epoch = packet.control_epoch
+            with self._records_lock:
+                self._control_epoch = packet.control_epoch
+                if epoch_reset:
+                    self._records.clear()
+                    self._latest_record=None
+                    self._records_lock.notify_all()
             if enqueue:
                 if self._mailbox is not None and packet.sim_step < self._mailbox.sim_step:
                     return False
                 self._mailbox = packet
                 self._mailbox_version += 1
+                self._input_pipeline.submit(packet)
                 self._mailbox_condition.notify()
         self.recorder.observation(packet)
         return True
 
     def _publish_record(self, record: ActionRecord) -> None:
         with self._records_lock:
+            if record.control_epoch != self._control_epoch:
+                return  # Epoch validation and publication share one linearization point.
             self._records[record.sequence] = record
             if self._latest_record is None or record.sequence > self._latest_record.sequence:
                 self._latest_record = record
@@ -1867,6 +1911,18 @@ class AsyncRTCPolicy:
                 )
             record = self._latest_record
             return record if record is not None and record.sequence > sequence else None
+
+    def next_after(self, sequence: int, wait_ms: int = 0) -> ActionRecord | None:
+        """Ordered delivery; latest output remains the model-side RTC reference."""
+        with self._records_lock:
+            def current_keys():
+                return [s for s,r in self._records.items()
+                        if s>sequence and r.control_epoch==self._control_epoch]
+            if wait_ms:
+                self._records_lock.wait_for(lambda:self._stop.is_set() or
+                    current_keys(),timeout=wait_ms/1000)
+            keys=current_keys()
+            return self._records[min(keys)] if keys else None
 
     def health(self) -> dict[str, object]:
         with self._records_lock:
@@ -2034,17 +2090,23 @@ class AsyncRTCPolicy:
     def _previous_prefix(self, packet: ObservationPacket) -> torch.Tensor | None:
         if self.chunk_scheduling_mode == "SYNC":
             return None
-        if packet.active_sequence < 0:
-            return None
         with self._records_lock:
-            record = self._records.get(packet.active_sequence)
-        if record is None:
-            LOG.warning("RTC prefix sequence %d is no longer available", packet.active_sequence)
+            record = self._records.get(packet.rtc_reference_sequence)
+        if packet.rtc_reference_sequence < 0:
             return None
-        index = max(0, min(packet.active_index, len(record.original)))
+        if record is None or record.control_epoch != packet.control_epoch:
+            raise ValueError('Runtime RTC reference is unavailable in this execution epoch')
+        index = packet.rtc_reference_offset
+        if index < 0 or index != packet.sim_step-record.source_step:
+            raise ValueError('Runtime RTC reference offset disagrees with source steps')
+        self._rtc_reference = (record.sequence, record.source_step, index)
+        self.recorder.event("rtc_previous_output", reference_sequence=record.sequence,
+            reference_source_step=record.source_step, source_step=packet.sim_step,
+            reference_offset=index, observed_active_sequence=packet.active_sequence,
+            observed_active_index=packet.active_index)
+        if index >= len(record.original):
+            raise ValueError('Runtime RTC reference is exhausted')
         prefix = record.original[index:].clone().to(self.device)
-        if prefix.numel() == 0:
-            return None
         if self.b2_action_representation == "pose_delta" or self.z1_action_representation == "ee_state_delta":
             prefix = self._reanchor_rtc_prefix(prefix, record, packet)
             b2_reanchored, ee_reanchored, _, _ = self._rtc_reanchor_status()
@@ -2071,21 +2133,27 @@ class AsyncRTCPolicy:
             # Hard conditioning must only freeze actions that are really queued.
             # The inference-RTC execution horizon and zero padding do not apply.
             return prefix
-        horizon = self.rtc_config.execution_horizon
-        if len(prefix) >= horizon:
-            return prefix[:horizon]
-        padded = torch.zeros((horizon, prefix.shape[-1]), dtype=prefix.dtype, device=prefix.device)
-        padded[: len(prefix)] = prefix
-        return padded
+        # Preserve the available previous output. A longer online delay must
+        # never constrain zero padding beyond a truncated fixed horizon.
+        return prefix
 
     def _rtc_conditioning(self, packet: ObservationPacket, inference_delay_steps: int) -> dict[str, object]:
         if self.chunk_scheduling_mode == "SYNC":
             return {}
         prefix = self._previous_prefix(packet)
         delay = inference_delay_steps
+        if prefix is None and delay:
+            raise ValueError('Runtime RTC delay requires an available reference')
+        if self.rtc_config.mode == "inference":
+            delay = inference_delay_steps
+            horizon = packet.rtc_execution_horizon
+            if (prefix is None and (delay or horizon)) or (prefix is not None and not 0 <= delay <= horizon <= len(prefix)):
+                raise ValueError('Runtime RTC lengths exceed the supplied reference')
+            return {"inference_delay": delay, "prev_chunk_left_over": prefix,
+                    "execution_horizon": horizon}
         if self.rtc_config.mode == "training":
             # First chunks and drained queues have no actions to freeze.
-            delay = inference_delay_steps if prefix is not None else 0
+            delay = inference_delay_steps
             if delay > self.training_rtc_max_delay:
                 raise ValueError(
                     f"Training-RTC estimated inference delay {delay} exceeds the checkpoint's "
@@ -2111,6 +2179,7 @@ class AsyncRTCPolicy:
             "state_num_frames": self.state_num_frames,
             "state_stride_steps": self.state_history_stride,
             "control_frequency_hz": self.low_level_hz,
+            "rtc_execution_horizon": self.rtc_config.execution_horizon,
             "action_history_enabled": self.action_history_enabled,
             "action_history_names": list(self.action_history_names),
         }
@@ -2230,35 +2299,45 @@ class AsyncRTCPolicy:
                 return anchor, prefix
         return self._observed_b2_velocity(packet), None
 
-    def _infer(self, packet: ObservationPacket) -> ActionRecord:
-        with self._model_lock:
-            return self._infer_unlocked(packet)
+    def _prepare_input(self, packet: ObservationPacket):
+        with self._preparation_lock, torch.inference_mode():
+            raw_batch = self._make_batch(packet)
+            images = None
+            if (hasattr(type(self.policy), "prepare_image_inputs")
+                    and self.policy.config.normalization_mapping.get(FeatureType.VISUAL) == NormalizationMode.IDENTITY
+                    and images_are_unchanged(self.preprocessor)):
+                images = self.policy.prepare_image_inputs(raw_batch)
+            return raw_batch, images
 
-    def _infer_unlocked(self, packet: ObservationPacket) -> ActionRecord:
+    def _infer(self, packet: ObservationPacket, prepared=None) -> ActionRecord:
+        with self._model_lock:
+            return self._infer_unlocked(packet, prepared)
+
+    def _infer_unlocked(self, packet: ObservationPacket, prepared=None) -> ActionRecord:
         # Adopt request context inside the inference lock, never from a global
         # management switch racing an already-running prediction.
         if packet.scheduling_mode is not None and packet.scheduling_mode != self.chunk_scheduling_mode:
             self.set_chunk_scheduling_mode(packet.scheduling_mode)
         started_ns = time.monotonic_ns()
         started = time.perf_counter()
-        raw_batch = self._make_batch(packet)
+        if prepared is None:
+            raw_batch, prepared_images = self._prepare_input(packet)
+        else:
+            raw_batch, prepared_images = prepared.value
         model_image_history = getattr(raw_batch, "model_image_history", None)
-        prepared_images = None
-        if (hasattr(type(self.policy), "prepare_images_async")
-                and self.device.type == "cpu" and not self.mem_enabled
-                and self.policy.config.normalization_mapping.get(FeatureType.VISUAL) == NormalizationMode.IDENTITY
-                and images_are_unchanged(self.preprocessor)):
-            prepared_images = self.policy.prepare_images_async(raw_batch)
-        try:
+        if prepared_images is None:
             batch = self.preprocessor(raw_batch)
-            preprocessed = time.perf_counter()
-            inference_delay_steps = 0 if self.chunk_scheduling_mode == "SYNC" else packet.inference_delay_steps
-            sim_rate = packet.source_steps_per_wall_second
-            conditioning = self._rtc_conditioning(packet, inference_delay_steps)
-        except BaseException:
-            if prepared_images is not None:
-                prepared_images.cancel()
-            raise
+        else:
+            # Identity visual transforms were checked by the preparation thread.
+            # Do not upload both the raw images and their ready model tensors.
+            image_fields = {key: value for key, value in raw_batch.items()
+                if key in self.camera_keys or key in {f"{name}_is_pad" for name in self.camera_keys}}
+            batch = self.preprocessor({key: value for key, value in raw_batch.items() if key not in image_fields})
+            batch.update(image_fields)
+        preprocessed = time.perf_counter()
+        inference_delay_steps = 0 if self.chunk_scheduling_mode == "SYNC" else packet.inference_delay_steps
+        self._rtc_reference = (-1, -1, -1)
+        conditioning = self._rtc_conditioning(packet, inference_delay_steps)
         if prepared_images is not None:
             conditioning["prepared_images"] = prepared_images
         diagnostic_flow_seed = getattr(packet, "diagnostic_flow_seed", None)
@@ -2341,6 +2420,7 @@ class AsyncRTCPolicy:
             )
         ee_anchor_kind, ee_anchor = self._ee_anchor(packet)
         record = ActionRecord(
+            request_id=packet.request_id,
             reset_preset_catalog=self.reset_preset_catalog,
             sequence=self._next_sequence,
             source_step=packet.sim_step,
@@ -2358,6 +2438,12 @@ class AsyncRTCPolicy:
             original=original,
             unsmoothed=unsmoothed,
             processed=processed,
+            input_prepare_started_ns=0 if prepared is None else prepared.started_ns,
+            input_prepare_finished_ns=0 if prepared is None else prepared.finished_ns,
+            input_selected_ns=started_ns,
+            rtc_reference_sequence=self._rtc_reference[0],
+            rtc_reference_source_step=self._rtc_reference[1],
+            rtc_reference_offset=self._rtc_reference[2],
             inference_started_ns=started_ns,
             inference_finished_ns=finished_ns,
             preprocess_seconds=preprocessed - started,
@@ -2368,7 +2454,6 @@ class AsyncRTCPolicy:
             rtc_mode=self.rtc_config.mode,
             rtc_conditioning_delay_steps=int(conditioning.get("inference_delay", 0)),
             velocity_smoothing_transition_step=smoothing_transition_step,
-            sim_steps_per_wall_second=sim_rate,
             model_image_history=model_image_history,
         )
         self._next_sequence += 1
@@ -2388,27 +2473,26 @@ class AsyncRTCPolicy:
                 if self._warmup_error is not None:
                     return
                 continue
-            with self._mailbox_condition:
-                self._mailbox_condition.wait_for(
-                    lambda: (
-                        self._stop.is_set()
-                        or self._warmup_requested.is_set()
-                        or (
-                            self._mailbox is not None and self._mailbox_version != self._last_inferred_version
-                        )
-                    ),
-                    timeout=0.25,
-                )
-                if self._stop.is_set():
-                    return
-                if self._warmup_requested.is_set():
-                    continue
-                packet = self._mailbox
-                version = self._mailbox_version
-            if packet is None or version == self._last_inferred_version:
+            prepared = self._input_pipeline.take()
+            if prepared is None:
                 continue
+            packet, version = prepared.packet, prepared.version
+            if self._stop.is_set():
+                return
+            inferred = False
             try:
-                record = self._infer(packet)
+                with self._model_lock:
+                    newer = self._input_pipeline.take(timeout=0)
+                    if newer is not None:
+                        prepared = newer
+                        packet, version = prepared.packet, prepared.version
+                    if (not self._input_pipeline.is_current(prepared)
+                            or packet.control_epoch != self._control_epoch or self._warmup_requested.is_set()):
+                        continue
+                    if prepared.error is not None:
+                        raise prepared.error
+                    record = self._infer_unlocked(packet, prepared)
+                    inferred = True
                 self._publish_record(record)
                 self._last_inferred_version = version
                 LOG.info(
@@ -2436,6 +2520,11 @@ class AsyncRTCPolicy:
                 )
                 if self._stop.wait(0.5):
                     return
+                # SYNC has acknowledged this request and waits for its result.
+                # A transient preparation/inference failure must not consume
+                # its only input forever. Newer inputs/epochs always win.
+                if not inferred and packet.control_epoch == self._control_epoch:
+                    self._input_pipeline.retry(prepared)
 
 
 _image_resource_servers = WeakKeyDictionary()
@@ -2608,7 +2697,8 @@ class VLARequestHandler(BaseHTTPRequestHandler):
         except ValueError:
             self._error(HTTPStatus.BAD_REQUEST, "invalid_cursor", "after must be an integer; wait_ms must be 0..20")
             return
-        record = self.engine.latest_after(after, wait_ms) if wait_ms else self.engine.latest_after(after)
+        poll=getattr(self.engine,"next_after",self.engine.latest_after)
+        record = poll(after, wait_ms) if wait_ms else poll(after)
         if record is None:
             self.send_response(HTTPStatus.NO_CONTENT)
             self.send_header("Content-Length", "0")

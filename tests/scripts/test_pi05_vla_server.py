@@ -57,6 +57,35 @@ from lerobot.scripts.pi05_vla_server import (
 EXECUTION_ACTION_NAMES = execution_action_names("ee_delta")
 
 
+@pytest.mark.parametrize('mode', ['SYNC', 'RTC'])
+def test_warmup_supplies_explicit_rtc_lengths(mode):
+    engine = AsyncRTCPolicy.__new__(AsyncRTCPolicy)
+    engine.device = torch.device('cpu')
+    engine.chunk_scheduling_mode = mode
+    engine.rtc_config = RTCConfig(enabled=mode == 'RTC', execution_horizon=25)
+    engine.supported_scheduling_modes = ('SYNC', 'RTC')
+    engine._warmup_inferences = 2
+    engine.preprocessor = engine.postprocessor = lambda value: value
+    engine._warmup_batch = lambda: {}
+    calls = []
+
+    def predict(batch, **conditioning):
+        if engine.rtc_config.enabled:
+            prefix = conditioning['prev_chunk_left_over']
+            assert conditioning['inference_delay'] == 0
+            assert conditioning['execution_horizon'] == (0 if prefix is None else 25)
+            calls.append(prefix is not None)
+        else:
+            assert not conditioning
+        return torch.zeros(1, 50, 10)
+
+    engine.policy = SimpleNamespace(predict_action_chunk=predict)
+    engine.recorder = SimpleNamespace(event=lambda *args, **kwargs: None)
+    engine._warmup()
+    assert calls == [False, True]
+    assert engine.rtc_config.enabled == (mode == 'RTC')
+
+
 @pytest.mark.parametrize("mode,horizon,expected", [("inference", 10, 10), ("inference", 60, 60), ("training", 10, 50)])
 def test_warmup_rtc_prefix_matches_execution_shape(mode, horizon, expected):
     engine = AsyncRTCPolicy.__new__(AsyncRTCPolicy)
@@ -83,7 +112,8 @@ def _complete_packet(**changes):
         actual_ee_state=np.zeros(len(EE_POSE_ACTION_NAMES), dtype=np.float32),
         base_jpeg=jpeg, wrist_jpeg=jpeg, model_input_schema=np.asarray("test"),
         model_state=np.zeros((3, 2), dtype=np.float32), model_state_is_pad=np.array([True, False, False]),
-        rtc_inference_delay_steps=np.int64(2), source_steps_per_wall_second=np.float64(5),
+        request_id=np.int64(0),rtc_inference_delay_steps=np.int64(2), rtc_reference_sequence=np.int64(7),
+        rtc_reference_offset=np.int64(1),rtc_execution_horizon=np.int64(10),
         model_image_history=np.zeros(0, dtype=np.uint8))
     data.update(changes)
     output = BytesIO()
@@ -96,7 +126,7 @@ def test_complete_packet_decoder_has_no_raw_stream_history():
     assert packet.prepared_state.shape == (3, 2)
     assert packet.prepared_state_is_pad.tolist() == [True, False, False]
     assert packet.inference_delay_steps == 2
-    assert packet.source_steps_per_wall_second == 5
+    assert packet.rtc_reference_sequence == 7
     assert not hasattr(packet, "telemetry_history")
     with pytest.raises(ValueError, match="Raw sensor histories"):
         decode_observation_packet(_complete_packet(history_states=np.zeros((3, 2))))
@@ -115,8 +145,6 @@ def test_worker_decodes_request_scoped_scheduling_mode(mode):
     {"model_state_is_pad": np.zeros(2, dtype=np.bool_)},
     {"model_state": np.full((3, 2), np.nan)},
     {"rtc_inference_delay_steps": np.int64(-1)},
-    {"source_steps_per_wall_second": np.float64(0)},
-    {"source_steps_per_wall_second": np.float64(np.inf)},
 ])
 def test_complete_packet_rejects_invalid_window_and_rtc_conditions(changes):
     with pytest.raises(ValueError):
@@ -241,6 +269,7 @@ def test_real_robot_jpeg_roles_reach_metadata_model_slots(wrist_first):
 
 
 def test_start_runs_compile_warmup_on_the_inference_worker() -> None:
+    from lerobot.scripts.pi05_ready_input import LatestReadyInput
     policy = AsyncRTCPolicy.__new__(AsyncRTCPolicy)
     policy._stop = Event()
     policy._worker_cleanup = None
@@ -252,6 +281,7 @@ def test_start_runs_compile_warmup_on_the_inference_worker() -> None:
     policy._mailbox_version = 0
     policy._last_inferred_version = 0
     policy._model_lock = Lock()
+    policy._input_pipeline = LatestReadyInput(lambda p: p)
     warmup_thread_ids: list[int] = []
 
     def warmup() -> None:
@@ -264,6 +294,7 @@ def test_start_runs_compile_warmup_on_the_inference_worker() -> None:
 
     policy.start()
     policy._worker.join(timeout=1.0)
+    policy._input_pipeline.close()
 
     assert warmup_thread_ids
     assert warmup_thread_ids == [policy._worker.ident]
@@ -271,6 +302,7 @@ def test_start_runs_compile_warmup_on_the_inference_worker() -> None:
 
 
 def test_inference_worker_immediately_consumes_an_observation_waiting_in_the_mailbox() -> None:
+    from lerobot.scripts.pi05_ready_input import LatestReadyInput
     policy = AsyncRTCPolicy.__new__(AsyncRTCPolicy)
     policy._stop = Event()
     policy._worker_cleanup = None
@@ -287,13 +319,17 @@ def test_inference_worker_immediately_consumes_an_observation_waiting_in_the_mai
     policy._inference_count = 0
     policy._last_error = None
     policy._last_error_traceback = None
+    policy._model_lock = Lock()
+    policy._control_epoch = 0
+    policy._input_pipeline = LatestReadyInput(lambda p: p)
+    policy._input_pipeline.start()
     policy.recorder = SimpleNamespace(action=lambda _: None)
     first_started = Event()
     release_first = Event()
     second_started = Event()
     starts: list[float] = []
 
-    def infer(packet: SimpleNamespace) -> SimpleNamespace:
+    def infer(packet: SimpleNamespace, prepared) -> SimpleNamespace:
         starts.append(time.monotonic())
         if packet.sim_step == 1:
             first_started.set()
@@ -302,31 +338,27 @@ def test_inference_worker_immediately_consumes_an_observation_waiting_in_the_mai
             second_started.set()
             policy._stop.set()
         return SimpleNamespace(
+            control_epoch=0,
             sequence=packet.sim_step,
             source_step=packet.sim_step,
             inference_seconds=0.0,
-            inference_delay_steps=0,
+            inference_delay_steps=0,request_id=0,
             processed=torch.zeros(1, 1),
         )
 
-    policy._infer = infer
+    policy._infer_unlocked = infer
     worker = Thread(target=policy._run)
     worker.start()
 
-    with policy._mailbox_condition:
-        policy._mailbox = SimpleNamespace(sim_step=1)
-        policy._mailbox_version += 1
-        policy._mailbox_condition.notify()
+    policy._input_pipeline.submit(SimpleNamespace(sim_step=1, control_epoch=0))
     assert first_started.wait(timeout=1.0)
-    with policy._mailbox_condition:
-        policy._mailbox = SimpleNamespace(sim_step=2)
-        policy._mailbox_version += 1
-        policy._mailbox_condition.notify()
+    policy._input_pipeline.submit(SimpleNamespace(sim_step=2, control_epoch=0))
     released_at = time.monotonic()
     release_first.set()
 
     assert second_started.wait(timeout=1.0)
     worker.join(timeout=1.0)
+    policy._input_pipeline.close()
     assert not worker.is_alive()
     assert starts[1] - released_at < 0.1
 
@@ -559,7 +591,6 @@ def test_action_packet_contains_replayable_model_and_execution_outputs(tmp_path)
         observation_received_ns=80,
         inference_delay_steps=2,
         velocity_smoothing_transition_step=1,
-        sim_steps_per_wall_second=50.0,
         rtc_mode="training",
         rtc_conditioning_delay_steps=2,
         model_image_history=b"recorded-image-history",
@@ -626,14 +657,18 @@ def test_server_preserves_prefix_padding_only_for_inference_rtc(rtc_mode: str) -
     policy.b2_action_representation = "velocity"
     policy.z1_action_representation = "ee_delta"
     original = torch.arange(12, dtype=torch.float32).reshape(4, 3)
-    policy._records = {7: SimpleNamespace(original=original)}
+    policy._latest_record = SimpleNamespace(sequence=7, source_step=8, control_epoch=0, original=original)
+    policy._records={7:policy._latest_record}
+    policy.recorder = SimpleNamespace(event=lambda *_args, **_kwargs: None)
 
-    prefix = policy._previous_prefix(SimpleNamespace(active_sequence=7, active_index=2))
+    prefix = policy._previous_prefix(SimpleNamespace(active_sequence=3, active_index=99, sim_step=10, control_epoch=0,
+        rtc_reference_sequence=7,rtc_reference_offset=2))
+    assert policy._rtc_reference == (7, 8, 2)
 
     if rtc_mode == "training":
         torch.testing.assert_close(prefix, original[2:])
     else:
-        torch.testing.assert_close(prefix, torch.cat([original[2:], torch.zeros(2, 3)]))
+        torch.testing.assert_close(prefix, original[2:])
 
 
 @pytest.mark.parametrize("rtc_mode", ["inference", "training"])
@@ -648,11 +683,14 @@ def test_server_reanchors_prefix_before_rtc_conditioning(rtc_mode: str) -> None:
     original = torch.arange(9, dtype=torch.float32).reshape(3, 3)
     record = SimpleNamespace(
         sequence=7,
+        source_step=9,
+        control_epoch=0,
         original=original,
         b2_anchor=np.zeros(3),
         ee_anchor=np.zeros(9),
     )
     policy._records = {7: record}
+    policy._latest_record = record
     calls = []
 
     def reanchor(prefix, previous, packet):
@@ -663,7 +701,8 @@ def test_server_reanchors_prefix_before_rtc_conditioning(rtc_mode: str) -> None:
     policy._rtc_reanchor_status = lambda: (True, False, (), "")
     policy._b2_global_pose = lambda _packet: np.ones(3)
     policy.recorder = SimpleNamespace(event=lambda *_args, **_kwargs: None)
-    packet = SimpleNamespace(active_sequence=7, active_index=1, sim_step=10, actual_ee_state=np.ones(9))
+    packet = SimpleNamespace(active_sequence=3, active_index=99, sim_step=10, control_epoch=0, actual_ee_state=np.ones(9),
+        rtc_reference_sequence=7,rtc_reference_offset=1)
 
     prefix = policy._previous_prefix(packet)
 
@@ -711,7 +750,9 @@ def test_server_training_rtc_cold_start_does_not_freeze_an_unavailable_prefix() 
     policy.training_rtc_max_delay = 4
     policy._previous_prefix = lambda _packet: None
 
-    assert policy._rtc_conditioning(SimpleNamespace(), 70) == {
+    with pytest.raises(ValueError,match='requires an available reference'):
+        policy._rtc_conditioning(SimpleNamespace(),70)
+    assert policy._rtc_conditioning(SimpleNamespace(), 0) == {
         "inference_delay": 0,
         "prev_chunk_left_over": None,
     }
@@ -1135,6 +1176,7 @@ def test_infer_records_model_action_names_and_source_step_anchor(
     model_names = (*B2_EXECUTION_VELOCITY_NAMES, *EE_DELTA_ACTION_NAMES, "gripper_target")
     policy = AsyncRTCPolicy.__new__(AsyncRTCPolicy)
     policy._model_lock = Lock()
+    policy._preparation_lock = Lock()
     policy.chunk_scheduling_mode = "SYNC" if scheduling_mode == "RTC" else "RTC"
     policy.rtc_config = RTCConfig(mode=rtc_mode)
     apply_mode = policy.set_chunk_scheduling_mode
@@ -1189,8 +1231,9 @@ def test_infer_records_model_action_names_and_source_step_anchor(
             control_epoch=3,
             sim_step=25,
             server_received_ns=0,
-            inference_delay_steps=7,
-            source_steps_per_wall_second=50.0,
+            inference_delay_steps=0,
+            rtc_reference_sequence=-1,rtc_reference_offset=0,rtc_execution_horizon=0,
+            request_id=0,
             executed_ee_target=np.zeros(9, dtype=np.float32),
             actual_ee_state=np.ones(9, dtype=np.float32),
             prepared_action_history=np.full((1, 9), 2., dtype=np.float32),
@@ -1219,10 +1262,12 @@ def test_infer_records_model_action_names_and_source_step_anchor(
     assert record.rtc_mode == rtc_mode
     assert policy.chunk_scheduling_mode == scheduling_mode
     assert policy.rtc_config.enabled == (scheduling_mode == "RTC")
-    assert record.inference_delay_steps == (7 if scheduling_mode == "RTC" else 0)
+    assert record.inference_delay_steps == 0
     assert policy._next_sequence == 2
-    conditioning_delay = 7 if rtc_mode == "inference" and scheduling_mode == "RTC" else 0
+    conditioning_delay = 0
     expected_conditioning = {"inference_delay": conditioning_delay, "prev_chunk_left_over": None} if scheduling_mode == "RTC" else {}
+    if rtc_mode == "inference" and scheduling_mode == "RTC":
+        expected_conditioning["execution_horizon"]=0
     if selector_enabled:
         expected_conditioning["return_reset_presets"] = True
     assert predict_calls == [expected_conditioning]
@@ -1248,22 +1293,25 @@ def test_completion_stops_motion_at_the_first_true_row() -> None:
 
 
 def _completion_engine(enabled):
+    from lerobot.scripts.pi05_ready_input import LatestReadyInput
     policy = AsyncRTCPolicy.__new__(AsyncRTCPolicy)
     policy._records_lock = Condition()
     policy._mailbox_condition = __import__("threading").Condition()
     actions = torch.zeros((3, len(EXECUTION_ACTION_NAMES)))
     actions[1, EXECUTION_ACTION_NAMES.index("task_complete")] = 1.0
-    policy._records = {4: SimpleNamespace(processed=actions, action_names=EXECUTION_ACTION_NAMES)}
+    policy._records = {4: SimpleNamespace(control_epoch=0,processed=actions, action_names=EXECUTION_ACTION_NAMES)}
+    policy._latest_record = None
     policy._mailbox = None
     policy._mailbox_version = 0
-    policy._control_epoch = None
+    policy._input_pipeline = LatestReadyInput(lambda p: p)
+    policy._control_epoch = 0
     policy._task_complete_latched = False
     policy.stop_on_model_task_complete = enabled
     policy.recorder = SimpleNamespace(observation=lambda _: None)
     return policy
 
 
-def test_server_latches_an_executed_completion_until_sim_step_resets():
+def test_server_latches_an_executed_completion_until_control_epoch_changes():
     policy = _completion_engine(True)
     def packet(step, index, epoch=0):
         return SimpleNamespace(sim_step=step, active_sequence=4, active_index=index, control_epoch=epoch)
@@ -1319,6 +1367,7 @@ def model_http(monkeypatch):
     server.engine = Mock()
     server.engine.input_spec.return_value = {"schema_id": "test"}
     server.engine.latest_after.return_value = None
+    server.engine.next_after = server.engine.latest_after
     server.engine.policy = SimpleNamespace(config=SimpleNamespace(chunk_size=50))
     server.engine.action_names = EXECUTION_ACTION_NAMES
     server.engine.model_action_names = ("b2_delta_x",)
@@ -1607,16 +1656,22 @@ def test_rtc_server_keeps_prefix_and_measured_delay_behavior() -> None:
     policy.b2_action_representation = "velocity"
     policy.z1_action_representation = "ee_delta"
     policy._records_lock = Lock()
-    policy._records = {7: SimpleNamespace(original=torch.arange(12).reshape(4, 3).float())}
+    policy._latest_record = SimpleNamespace(sequence=7, source_step=9, control_epoch=0,
+        original=torch.arange(12).reshape(4, 3).float())
+    policy._records={7:policy._latest_record}
+    policy.recorder = SimpleNamespace(event=lambda *_args, **_kwargs: None)
     policy._mailbox_condition = Lock()
-    packet = SimpleNamespace(active_sequence=7, active_index=1)
+    packet = SimpleNamespace(active_sequence=3, active_index=99, sim_step=10, control_epoch=0,
+        rtc_reference_sequence=7,rtc_reference_offset=1,rtc_execution_horizon=3)
 
     assert _rtc_enabled_for_chunk_scheduling("RTC")
     torch.testing.assert_close(
         policy._previous_prefix(packet),
-        torch.tensor([[3.0, 4.0, 5.0], [6.0, 7.0, 8.0]]),
+        torch.tensor([[3.0, 4.0, 5.0], [6.0, 7.0, 8.0], [9.0, 10.0, 11.0]]),
     )
-    assert policy._rtc_conditioning(packet, 11)["inference_delay"] == 11
+    assert policy._rtc_conditioning(packet, 3)["inference_delay"] == 3
+    with pytest.raises(ValueError,match='Runtime RTC lengths'):
+        policy._rtc_conditioning(packet,11)
 
 
 

@@ -8,6 +8,7 @@ import torch
 
 from lerobot.configs import FeatureType, NormalizationMode
 from lerobot.processor import NormalizerProcessorStep
+from lerobot.scripts.pi05_cpu_images import rgb_window
 
 
 def images_are_unchanged(preprocessor) -> bool:
@@ -138,7 +139,8 @@ class ImageTensorCache:
                     shapes.update(entry[0] for entry in available.values())
                     if len(shapes) != 1:
                         raise ValueError("Image shapes differ within one camera window")
-                    pixels = self.levels[self._upload(key, new_images).long()]
+                    converted = rgb_window(new_images) if self.device.type == 'cpu' else None
+                    pixels = converted[0] if converted is not None else self.levels[self._upload(key, new_images).long()]
                     resized = self.resize(pixels.permute(0, 2, 3, 1), *self.resolution).permute(0, 3, 1, 2)
                     for content, image in zip(missing, resized, strict=True):
                         entry = new_images[0].shape, image.clone()

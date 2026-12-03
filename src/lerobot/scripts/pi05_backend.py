@@ -42,7 +42,7 @@ class Pi05Backend:
     def poll(self, after: int, wait_ms: int = 0) -> dict[str, Any] | None:
         if self.closed:
             raise OSError("Backend session closed")
-        record = self.engine.latest_after(after, wait_ms)
+        record = getattr(self.engine,"next_after",self.engine.latest_after)(after, wait_ms)
         return None if record is None else self.api.action_packet_values(record)
 
     def close(self) -> None:

@@ -79,7 +79,6 @@ def action(history):
         observation_received_ns=0,
         inference_delay_steps=0,
         velocity_smoothing_transition_step=0,
-        sim_steps_per_wall_second=50,
         model_image_history=history,
     )
 
@@ -128,11 +127,15 @@ def test_output_contains_reference_not_repeated_jpegs_and_recorder_replays(tmp_p
     record = action(packet.model_image_history)
     output = load_arrays(encode_action_packet(record))
     assert output["model_input_sha256"].item() == hashlib.sha256(payload).hexdigest()
+    assert output['source_base_capture_ns']==expected['base_capture_ns'][-1]
+    assert output['source_wrist_capture_ns']==expected['wrist_capture_ns'][-1]
+    assert output['source_reference_ns']==(expected['base_capture_ns'][-1]+expected['wrist_capture_ns'][-1])//2
     assert "model_image_history" not in output
     old = load_arrays(
         encode_action_packet(replace(record, model_image_history=legacy["model_image_history"].tobytes()))
     )
-    for key in output.keys() - {"model_input_sha256"}:
+    for key in output.keys() - {"model_input_sha256",'source_base_capture_ns',
+            'source_wrist_capture_ns','source_reference_ns'}:
         np.testing.assert_array_equal(output[key], old[key])
     assert len(encode_action_packet(record)) < len(
         encode_action_packet(replace(record, model_image_history=legacy["model_image_history"].tobytes()))
@@ -184,6 +187,7 @@ def test_transport_capability_does_not_change_model_schema_identity():
     engine.mem_image_num_frames, engine.mem_image_interval_ns = 3, 500_000_000
     engine.state_num_frames, engine.state_history_stride, engine.low_level_hz = 3, 2, 50
     engine.action_history_enabled, engine.action_history_names = False, ()
+    engine.rtc_config=SimpleNamespace(execution_horizon=10)
     spec = engine.input_spec()
     assert spec["image_transport"] == "jpeg-table-v1"
     legacy = {key: value for key, value in spec.items() if key not in {"image_transport", "image_resources", "result_wait_ms", "array_transport", "persistent_http", "schema_id"}}

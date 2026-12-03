@@ -17,7 +17,7 @@ class ApxInfPreparedPolicy:
     def eval(self):
         return self
 
-    def _rtc_inputs(self, prefix, delay):
+    def _rtc_inputs(self, prefix, delay, execution_horizon):
         raise NotImplementedError("A delivery adapter must implement explicit RTC conditioning")
 
     def _infer_prepared(self, patches, tokens, mask, noise, conditioning):
@@ -38,26 +38,67 @@ class ApxInfPreparedPolicy:
 
         return self._image_executor.submit(prepare)
 
-    def predict_action_chunk(self, batch, *, noise=None, inference_delay=0, prev_chunk_left_over=None,
-                             prepared_images=None):
-        try:
-            conditioning = self._rtc_inputs(prev_chunk_left_over, inference_delay)
-            if self.runner is None:
-                self.runner = self._runner_factory()
-                if (self.runner.action_horizon, self.runner.action_dim, self.runner.num_views) != (50, 32, 2):
-                    raise RuntimeError("Loaded ApxInf network dimensions differ from profile")
-            images, masks, _ = (preprocess_pi05_images(batch, self.config, torch.device("cpu"))
-                                if prepared_images is None else prepared_images.result())
-        except BaseException:
-            if prepared_images is not None:
-                prepared_images.cancel()
-            raise
+    def prepare_image_inputs(self, batch):
+        """Prepare patches on the input thread, never call the native runner."""
+        keys = tuple(getattr(self.config, "image_features", ()))
+        if (
+            len(keys) == 2
+            and not getattr(self.config, "mem_vit_enabled", False)
+            and tuple(getattr(self.config, "image_resolution", ())) == (224, 224)
+            and all(
+                key in batch
+                and isinstance(batch[key], torch.Tensor)
+                and batch[key].device.type == "cpu"
+                and batch[key].dtype == torch.float32
+                and tuple(batch[key].shape) == (1, 3, 224, 224)
+                for key in keys
+            )
+        ):
+            # Preserve the two float32 rounding operations while writing
+            # directly in native patch order. Never reuse a published buffer:
+            # the next observation may be prepared during current inference.
+            patches = np.empty((2, 16, 16, 3, 14, 14), dtype=np.float32)
+            for camera, key in enumerate(keys):
+                pixels = batch[key].detach().numpy()[0]
+                np.multiply(
+                    pixels.reshape(3, 16, 14, 16, 14).transpose(1, 3, 0, 2, 4),
+                    np.float32(2), out=patches[camera],
+                )
+            np.subtract(patches, np.float32(1), out=patches)
+            return patches.reshape(512, 588)
+        images, masks, _ = preprocess_pi05_images(batch, self.config, torch.device("cpu"))
         if len(images) != 2 or any(not bool(mask.all()) for mask in masks):
             raise ValueError("This ApxInf handoff requires both cameras")
         values = torch.stack(images, dim=1).detach().numpy()
         if values.shape != (1, 2, 3, 224, 224):
             raise ValueError("Expected batch size one and two 224x224 views")
         patches = values[0].reshape(2, 3, 16, 14, 16, 14).transpose(0, 2, 4, 1, 3, 5).reshape(512, 588)
+        return np.ascontiguousarray(patches, dtype=np.float32)
+
+    def predict_action_chunk(self, batch, *, noise=None, inference_delay=0, prev_chunk_left_over=None,
+                             prepared_images=None, execution_horizon=None):
+        try:
+            conditioning = self._rtc_inputs(prev_chunk_left_over, inference_delay, execution_horizon)
+            if self.runner is None:
+                self.runner = self._runner_factory()
+                if (self.runner.action_horizon, self.runner.action_dim, self.runner.num_views) != (50, 32, 2):
+                    raise RuntimeError("Loaded ApxInf network dimensions differ from profile")
+            if prepared_images is None:
+                patches = self.prepare_image_inputs(batch)
+            elif isinstance(prepared_images, np.ndarray):
+                patches = prepared_images
+            else:
+                images, masks, _ = prepared_images.result()
+                if len(images) != 2 or any(not bool(mask.all()) for mask in masks):
+                    raise ValueError("This ApxInf handoff requires both cameras")
+                values = torch.stack(images, dim=1).detach().numpy()
+                if values.shape != (1, 2, 3, 224, 224):
+                    raise ValueError("Expected batch size one and two 224x224 views")
+                patches = values[0].reshape(2, 3, 16, 14, 16, 14).transpose(0, 2, 4, 1, 3, 5).reshape(512, 588)
+        except BaseException:
+            if prepared_images is not None and not isinstance(prepared_images, np.ndarray):
+                prepared_images.cancel()
+            raise
         mask = batch[OBS_LANGUAGE_ATTENTION_MASK].bool().cpu().numpy()
         tokens = batch[OBS_LANGUAGE_TOKENS].cpu().numpy()
         if noise is None:

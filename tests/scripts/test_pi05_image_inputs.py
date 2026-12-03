@@ -12,6 +12,25 @@ from lerobot.scripts.pi05_image_inputs import ImageTensorCache, images_are_uncha
 from lerobot.scripts.pi05_vla_server import _decode_jpeg_window
 
 
+@pytest.mark.parametrize('shape',[(23,39,3),(480,640,3),(640,480,3)])
+def test_fused_cpu_conversion_and_fallback_are_pixel_equal(shape,monkeypatch,tmp_path):
+    import lerobot.scripts.pi05_image_inputs as module
+    from lerobot.scripts import pi05_cpu_images as fused
+    monkeypatch.setenv('LEROBOT_CPU_IMAGE_OPS_CACHE',str(tmp_path))
+    fused.build()
+    windows={'base':[jpeg(3,shape),jpeg(4,shape)]}
+    def cache():
+        return ImageTensorCache(('base',),2,(224,224),torch.device('cpu'),
+            _decode_jpeg_window,resize_with_pad_torch)
+    try:
+        converted=cache().prepare(windows)['base']
+        monkeypatch.setattr(module,'rgb_window',lambda images:None)
+        reference=cache().prepare(windows)['base']
+        assert torch.equal(converted,reference)
+    finally:
+        fused._kernel.cache_clear()
+
+
 def jpeg(seed, shape=(23, 39, 3)):
     pixels = np.random.default_rng(seed).integers(0, 256, shape, dtype=np.uint8)
     return cv2.imencode(".jpg", pixels)[1]

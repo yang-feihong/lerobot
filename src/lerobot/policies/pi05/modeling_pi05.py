@@ -2312,6 +2312,16 @@ class PI05Policy(PreTrainedPolicy):
             mem_vit_window_num_frames=mem_vit_window_num_frames,
             mem_vit_memory_mask=mem_vit_memory_mask)
 
+    def prepare_image_inputs(self, batch):
+        """CPU-only image preparation; no model weights or mutable RTC state."""
+        window, memory_mask = None, None
+        if self.config.mem_vit_enabled:
+            window, _, memory_mask = self._mem_vit_window_plan(
+                batch, randomize=False, preserve_input_window=True
+            )
+        return preprocess_pi05_images(batch, self.config, torch.device("cpu"),
+            mem_vit_window_num_frames=window, mem_vit_memory_mask=memory_mask)
+
     def prepare_action(self, batch):
         """Pad action"""
         actions = pad_vector(batch[ACTION], self.config.max_action_dim)
@@ -2989,11 +2999,19 @@ class PI05Policy(PreTrainedPolicy):
             if self.config.state_action_encoding == "continuous"
             else (1, None, None)
         )
-        images, img_masks, image_memory_masks = self._preprocess_images(
-            batch,
-            mem_vit_window_num_frames=mem_vit_window_num_frames,
-            mem_vit_memory_mask=mem_vit_memory_mask,
-        )
+        prepared_images = kwargs.pop("prepared_images", None)
+        if prepared_images is None:
+            images, img_masks, image_memory_masks = self._preprocess_images(
+                batch,
+                mem_vit_window_num_frames=mem_vit_window_num_frames,
+                mem_vit_memory_mask=mem_vit_memory_mask,
+            )
+        else:
+            device = next(self.parameters()).device
+            images, img_masks, image_memory_masks = (
+                [None if value is None else value.to(device) for value in group]
+                for group in prepared_images
+            )
         tokens, masks = batch[f"{OBS_LANGUAGE_TOKENS}"], batch[f"{OBS_LANGUAGE_ATTENTION_MASK}"]
 
         # Sample actions using the model (pass through RTC kwargs, no separate state needed for PI05)
