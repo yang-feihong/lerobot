@@ -65,6 +65,7 @@ from .b2_action_transform import (
     select_dataset_action_supervision,
 )
 from .configuration_pi05 import PI05Config
+from .ee_reference_contract import LEGACY, command_memory_enabled, command_lookup_frames, reference_only
 
 OBS_ACTION_HISTORY = "observation.action_history"
 
@@ -74,7 +75,13 @@ def _ee_reference_kwargs(config):
     if config.ee_delta_reference == "previous_command":
         names = action_history_schema(config)[0]
         indices = tuple(names.index(name) for name in DATASET_ACTION_NAMES[5:14])
-    return {"ee_delta_reference": config.ee_delta_reference, "ee_history_anchor_indices": indices}
+    geometry = ()
+    if (config.ee_reference_fallback == "supervision_mount_v1" and config.ee_supervision_source == "recorded_action"
+            and config.z1_action_representation == "ee_state_delta"):
+        source = config.dataset_state_feature_names or []
+        geometry = tuple(source.index(name) for name in ("b2_trunk_roll", "b2_trunk_pitch"))
+    return {"ee_delta_reference": config.ee_delta_reference, "ee_history_anchor_indices": indices,
+            "ee_reference_fallback": config.ee_reference_fallback, "ee_reference_roll_pitch_indices": geometry}
 
 
 def _is_history_normalizer(step):
@@ -85,7 +92,7 @@ def _is_history_normalizer(step):
 
 def validate_action_history_normalizer(config, preprocessor):
     """Fail closed when a saved enabled-input contract lacks matching statistics."""
-    if not config.action_history_enabled:
+    if not command_memory_enabled(config):
         return
     matches = [step for step in preprocessor.steps if _is_history_normalizer(step)]
     if len(matches) != 1:
@@ -146,10 +153,10 @@ def _action_history_steps(
     config: PI05Config, dataset_stats: dict[str, dict[str, Any]] | None
 ) -> tuple[Pi05SplitActionHistoryProcessorStep, NormalizerProcessorStep | None] | tuple[()]:
     needs_reference = config.z1_action_representation == "ee_delta"
-    if not config.action_history_enabled and not needs_reference:
+    if not command_memory_enabled(config) and not needs_reference:
         return ()
-    history_length = config.state_num_frames - 1 if config.action_history_enabled else 0
-    if config.action_history_enabled:
+    history_length = command_lookup_frames(config) if command_memory_enabled(config) else 0
+    if command_memory_enabled(config):
         _names, indices, source_dim = action_history_schema(config)
     else:
         # Only the historical zero-history reference step uses output switches.
@@ -158,8 +165,8 @@ def _action_history_steps(
             if key not in {"representation", "z1_representation",
                            "ee_delta_rotation_representation", "include_task_blocked"}
         })
-    ee_validity_enabled = config.action_history_enabled and config.action_history_ee_semantics in {
-        "active_only_v1", "mode_reset_target_v2"}
+    ee_validity_enabled = command_memory_enabled(config) and (reference_only(config) or config.action_history_ee_semantics in {
+        "active_only_v1", "mode_reset_target_v2"})
     ee_columns = ()
     mode_indices = (3, 4)
     if ee_validity_enabled:
@@ -174,10 +181,16 @@ def _action_history_steps(
         ee_validity_enabled=ee_validity_enabled,
         ee_columns=ee_columns,
         mode_indices=mode_indices,
+        history_names=tuple(_names) if command_memory_enabled(config) else (),
+        source_state_names=tuple(config.dataset_state_feature_names or ()),
+        ee_reference_input_mode=config.ee_reference_input_mode,
+        ee_state_anchor_indices=tuple(config.ee_state_anchor_indices or ()),
+        ee_reference_fallback=config.ee_reference_fallback,
+        ee_supervision_source=config.ee_supervision_source,
         reset_columns=(tuple((i, RESET_TARGET_NAMES.index(name)) for i, name in enumerate(_names)
                              if name in RESET_TARGET_NAMES) if config.action_history_enabled else ()),
     )
-    if not config.action_history_enabled:
+    if not command_memory_enabled(config):
         return split, None
     action_mode = config.normalization_mapping.get(
         FeatureType.ACTION, config.normalization_mapping.get("ACTION")
@@ -202,6 +215,12 @@ class Pi05SplitActionHistoryProcessorStep(ProcessorStep):
     ee_columns: tuple[int, ...] = ()
     mode_indices: tuple[int, ...] = (3, 4)
     reset_columns: tuple[tuple[int, int], ...] = ()
+    history_names: tuple[str, ...] = ()
+    source_state_names: tuple[str, ...] = ()
+    ee_reference_input_mode: str = LEGACY
+    ee_state_anchor_indices: tuple[int, ...] = ()
+    ee_reference_fallback: str = "physical_state_v0"
+    ee_supervision_source: str = "control_action"
 
     def __call__(self, transition: EnvTransition) -> EnvTransition:
         action = transition.get(TransitionKey.ACTION)
@@ -250,6 +269,28 @@ class Pi05SplitActionHistoryProcessorStep(ProcessorStep):
             if self.history_length:
                 complementary[f"{OBS_ACTION_HISTORY}_is_pad"] = combined_pad[..., : self.history_length]
             complementary[pad_key] = combined_pad[..., self.history_length :]
+        if self.history_length and reference_only(self):
+            history = observations[OBS_ACTION_HISTORY].clone()
+            ee = [i for i, name in enumerate(self.history_names) if name.startswith("height_invariant_ee_")]
+            if len(ee) != 9 or len(self.ee_state_anchor_indices) != 9 or self.history_length != 1:
+                raise ValueError("EE-only reference requires one slot and a resolved 9D measured EE state")
+            state = observations[OBS_STATE]
+            current = state[..., -1, :] if state.ndim == history.ndim else state
+            measured = current[..., list(self.ee_state_anchor_indices)]
+            if self.ee_reference_fallback == "supervision_mount_v1" and self.ee_supervision_source == "recorded_action":
+                from lerobot.utils.command_reference import MOUNT_DELTA_KEY, command_space_state
+                rp = [self.source_state_names.index(name) for name in ("b2_trunk_roll", "b2_trunk_pitch")]
+                measured = command_space_state(measured, current[..., rp], observations[MOUNT_DELTA_KEY].to(measured))
+            feature_key = f"{OBS_ACTION_HISTORY}_feature_is_pad"
+            feature_pad = complementary[feature_key]
+            history_pad = complementary[f"{OBS_ACTION_HISTORY}_is_pad"]
+            unavailable = history_pad[..., -1].bool() | feature_pad[..., -1, ee].any(dim=-1)
+            history[..., -1, ee] = torch.where(unavailable[..., None], measured, history[..., -1, ee])
+            feature_pad = torch.ones_like(history, dtype=torch.bool)
+            feature_pad[..., ee] = False
+            complementary[feature_key] = feature_pad
+            complementary[f"{OBS_ACTION_HISTORY}_is_pad"] = torch.zeros_like(history_pad,dtype=torch.bool)
+            observations[OBS_ACTION_HISTORY] = history
         new_transition[TransitionKey.COMPLEMENTARY_DATA] = complementary
         return new_transition
 
@@ -267,6 +308,12 @@ class Pi05SplitActionHistoryProcessorStep(ProcessorStep):
             "ee_columns": list(self.ee_columns),
             "mode_indices": list(self.mode_indices),
             "reset_columns": [list(pair) for pair in self.reset_columns],
+            "history_names": list(self.history_names),
+            "source_state_names": list(self.source_state_names),
+            "ee_reference_input_mode": self.ee_reference_input_mode,
+            "ee_state_anchor_indices": list(self.ee_state_anchor_indices),
+            "ee_reference_fallback": self.ee_reference_fallback,
+            "ee_supervision_source": self.ee_supervision_source,
         }
 
 
@@ -289,6 +336,8 @@ class Pi05ActionRepresentationProcessorStep(ProcessorStep):
     ee_state_anchor_indices: tuple[int, ...] = ()
     ee_history_anchor_indices: tuple[int, ...] = ()
     ee_delta_reference: str = "current_state"
+    ee_reference_fallback: str = "physical_state_v0"
+    ee_reference_roll_pitch_indices: tuple[int, ...] = ()
     predict_arm_teleop_inactive: bool = True
     predict_arm_reset: bool = True
     predict_ee_pose: bool = True
@@ -387,6 +436,15 @@ class Pi05ActionRepresentationProcessorStep(ProcessorStep):
                 raise ValueError(
                     f"Cannot extract EE anchor from state={tuple(state.shape)}, action={tuple(action.shape)}"
                 )
+            if self.ee_reference_fallback == "supervision_mount_v1" and self.ee_supervision_source == "recorded_action":
+                from lerobot.utils.command_reference import MOUNT_DELTA_KEY, command_space_state
+                if len(self.ee_reference_roll_pitch_indices) != 2 or MOUNT_DELTA_KEY not in observations:
+                    raise ValueError("Raw-command reference requires recording-keyed mount provenance")
+                current = state[..., self.state_history_length - 1, :] if state.ndim == action.ndim else state
+                ee_state_anchor = command_space_state(
+                    ee_state_anchor, current[..., list(self.ee_reference_roll_pitch_indices)],
+                    observations.pop(MOUNT_DELTA_KEY).to(device=state.device, dtype=state.dtype))
+                new_transition[TransitionKey.OBSERVATION] = observations
             if self.ee_delta_reference == "previous_command":
                 history = observations[OBS_ACTION_HISTORY]
                 if len(self.ee_history_anchor_indices) != 9 or history.shape[-2] < 1:
@@ -399,6 +457,11 @@ class Pi05ActionRepresentationProcessorStep(ProcessorStep):
                 ee_state_anchor = command_reference_anchor(
                     ee_state_anchor, history[..., list(self.ee_history_anchor_indices)], valid
                 )
+            if getattr(self, "record_reference_anchor", False):
+                # Offline diagnostics only, before normalization/selection.
+                complementary = dict(new_transition.get(TransitionKey.COMPLEMENTARY_DATA, {}) or {})
+                complementary["ee_reference_anchor"] = ee_state_anchor
+                new_transition[TransitionKey.COMPLEMENTARY_DATA] = complementary
         if not self.inverse and self.state_indices:
             observations = dict(new_transition.get(TransitionKey.OBSERVATION, {}))
             state = observations.get(OBS_STATE)
@@ -464,6 +527,8 @@ class Pi05ActionRepresentationProcessorStep(ProcessorStep):
             "ee_delta_supervision_mode": self.ee_delta_supervision_mode,
             "ee_supervision_source": self.ee_supervision_source,
             "ee_delta_reference": self.ee_delta_reference,
+            "ee_reference_fallback": self.ee_reference_fallback,
+            "ee_reference_roll_pitch_indices": list(self.ee_reference_roll_pitch_indices),
             "ee_history_anchor_indices": list(self.ee_history_anchor_indices),
             "ee_state_anchor_indices": list(self.ee_state_anchor_indices),
             "predict_arm_teleop_inactive": self.predict_arm_teleop_inactive,
@@ -558,7 +623,7 @@ def reconcile_pi05_action_representation_processors(
         )
         steps.insert(relative_index, split_step)
         if history_normalizer is not None:
-            if raw_dataset_stats is None and saved_history_normalizer is not None:
+            if (raw_dataset_stats is None or reference_only(config)) and saved_history_normalizer is not None:
                 # Deployment/ordinary resume have no raw dataset statistics:
                 # keep the loaded tensor statistics instead of replacing them
                 # by an empty normalizer. Refresh only for explicit new data.

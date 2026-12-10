@@ -82,8 +82,8 @@ def test_named_selection_stats_and_projection_ignore_output_dimensions(
     model.config = cfg
     model.gradient_checkpointing_enabled = False
     model.action_memory_proj = torch.nn.Linear(cfg.max_action_history_dim, 24)
-    tokens = model.embed_action_memory(history + 1)
-    assert tokens.shape == (2, 12, 24)
+    tokens = model.embed_action_memory(history[:, -1:] + 1)
+    assert tokens.shape == (2, 1, 24)
     tokens.sum().backward()
     assert model.action_memory_proj.weight.grad.abs().sum() > 0
 

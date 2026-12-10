@@ -62,7 +62,7 @@ mapfile -t semantic_task_spec < <(
   python3 "${plan_dir}/semantic_plan.py" \
     --presets "${semantic_presets_file}" --jobs "${training_jobs_file}" resolve "${task_id}"
 )
-[[ "${#semantic_task_spec[@]}" -eq 16 ]] || {
+[[ "${#semantic_task_spec[@]}" -eq 18 ]] || {
   echo "Failed to resolve semantic task ${task_id} from ${training_jobs_file}" >&2
   exit 2
 }
@@ -84,6 +84,8 @@ effective_train_steps="${task_train_steps:-${TRAIN_STEPS}}"
 semantic_source_weights='{}'
 semantic_domain_weights="${semantic_task_spec[14]}"
 semantic_instruction_domain_weights="${semantic_task_spec[15]}"
+semantic_task_namespaces="${semantic_task_spec[16]}"
+semantic_task_source_groups="${semantic_task_spec[17]}"
 
 # Ordinary resume keeps the saved policy, even when an old plan omitted weights.
 # A fork is required to adopt the new automatic policy on an existing run.
@@ -174,6 +176,8 @@ common_args=(
   --semantic-phases="${semantic_phases}"
   --semantic-phase-weights="${semantic_phase_weights}"
   --semantic-source-weights="${semantic_source_weights}"
+  --semantic-task-namespaces="${semantic_task_namespaces}"
+  --semantic-task-source-groups="${semantic_task_source_groups}"
   --semantic-domain-weights="${semantic_domain_weights}"
   --semantic-instruction-domain-weights="${semantic_instruction_domain_weights}"
   --random-semantic-view=true
@@ -198,13 +202,15 @@ common_args=(
   --z1-action-representation="${Z1_ACTION_REPRESENTATION}"
   --ee-supervision-source="${EE_SUPERVISION_SOURCE:-recorded_action}"
   --ee-delta-reference="${EE_DELTA_REFERENCE:-previous_command}"
+  --ee-reference-fallback="${EE_REFERENCE_FALLBACK:-supervision_mount_v1}"
   --action-semantics-profile="${ACTION_SEMANTICS_PROFILE}"
   --action-loss-schema="${ACTION_LOSS_SCHEMA}"
   --action-continuous-group-weight="${ACTION_CONTINUOUS_GROUP_WEIGHT}"
   --action-discrete-group-weight="${ACTION_DISCRETE_GROUP_WEIGHT}"
   --predict-task-complete="${PREDICT_TASK_COMPLETE}"
   --predict-task-blocked="${PREDICT_TASK_BLOCKED}"
-  --action-history-enabled="${ACTION_HISTORY_ENABLED:-true}"
+  --action-history-enabled="${ACTION_HISTORY_ENABLED:-false}"
+  --ee-reference-input-mode="${EE_REFERENCE_INPUT_MODE:-ee_reference_only_v1}"
   --action-history-feature-names="${ACTION_HISTORY_FEATURE_NAMES:-null}"
   --action-history-ee-semantics="${ACTION_HISTORY_EE_SEMANTICS:-null}"
   --max-action-history-dim="${MAX_ACTION_HISTORY_DIM:-32}"
@@ -225,12 +231,14 @@ task = json.load(open(sys.argv[1]))["jobs"][sys.argv[2]]
 print(task.get("model_init_checkpoint", ""))
 print(task.get("reset_preset_sidecar", ""))
 print(task.get("reset_preset_unknown_target_policy", ""))
+print(task.get("initialization_stats_path", ""))
 PY_INIT
 )
 if [[ "${command}" == start || "${command}" == dry-run ]]; then
   [[ -z "${initialization_spec[0]}" ]] || common_args+=(--model-init-checkpoint="${initialization_spec[0]}")
   [[ -z "${initialization_spec[1]}" ]] || common_args+=(--reset-preset-sidecar="${initialization_spec[1]}")
   [[ -z "${initialization_spec[2]}" ]] || common_args+=(--reset-preset-unknown-target-policy="${initialization_spec[2]}")
+  [[ -z "${initialization_spec[3]}" ]] || common_args+=(--initialization-stats-path="${initialization_spec[3]}")
 fi
 
 describe() {
@@ -311,7 +319,7 @@ PY
       "${BASE_POLICY_ARTIFACT_ID}" "${BASE_POLICY_SHA256}" \
       "${MEM_VIT_ARTIFACT_ID}" "${MEM_VIT_SHA256}" \
       "${POLICY_TOKENIZER_ARTIFACT_ID}" "${POLICY_TOKENIZER_SHA256}" \
-      "${allow_resume_instruction_extension}" "${semantic_domain_weights}" "${semantic_instruction_domain_weights}" <<'PY'
+      "${allow_resume_instruction_extension}" "${semantic_domain_weights}" "${semantic_instruction_domain_weights}" "${semantic_task_namespaces}" "${semantic_task_source_groups}" <<'PY'
 import json
 import sys
 
@@ -383,6 +391,10 @@ def memory_matches() -> bool:
 
 
 expected = {
+    "dataset.semantic_task_source_groups": fork_mode
+    or dataset.get("semantic_task_source_groups", {}) == json.loads(sys.argv[32]),
+    "dataset.semantic_task_namespaces": fork_mode
+    or dataset.get("semantic_task_namespaces", []) == json.loads(sys.argv[31]),
     "dataset.semantic_domain_weights": fork_mode
     or dataset.get("semantic_domain_weights", {}) == json.loads(sys.argv[29]),
     "dataset.semantic_instruction_domain_weights": fork_mode
@@ -439,6 +451,8 @@ PY
       --semantic-phases="${semantic_phases}"
       --semantic-phase-weights="${semantic_phase_weights}"
       --semantic-source-weights="${semantic_source_weights}"
+      --semantic-task-namespaces="${semantic_task_namespaces}"
+      --semantic-task-source-groups="${semantic_task_source_groups}"
       --semantic-domain-weights="${semantic_domain_weights}"
       --semantic-instruction-domain-weights="${semantic_instruction_domain_weights}"
       --random-semantic-view=true

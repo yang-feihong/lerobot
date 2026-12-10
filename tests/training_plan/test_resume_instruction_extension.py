@@ -79,6 +79,8 @@ def test_same_run_instruction_extension_requires_opt_in_and_keeps_old_contracts(
         str(allow).lower(),
         "{}",
         "{}",
+        "[]",
+        "{}",
     ]
     result = subprocess.run(
         [sys.executable, "-", *args],

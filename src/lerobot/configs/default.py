@@ -76,6 +76,10 @@ class DatasetConfig:
     semantic_phases: list[str] = field(default_factory=list)
     semantic_phase_weights: dict[str, float] = field(default_factory=dict)
     semantic_source_weights: dict[str, float] = field(default_factory=dict)
+    # Non-empty only for task-balanced presets; episodes declare task_family.
+    semantic_task_namespaces: list[str] = field(default_factory=list)
+    # Optional explicit identity declaration for accepted, untagged sidecars.
+    semantic_task_source_groups: dict[str, list[str]] = field(default_factory=dict)
     # None: automatic 3:1 in mixed cells, single-domain cells use their available domain.
     # Explicit {} retains natural mixing (including historical checkpoints).
     semantic_domain_weights: dict[str, float] | None = None
@@ -83,6 +87,10 @@ class DatasetConfig:
 
     def __post_init__(self) -> None:
         from lerobot.data_domains import validate_domain_weights, validate_instruction_domain_weights
+        from lerobot.semantic_tasks import validate_task_matrix
+
+        validate_task_matrix(self.semantic_task_namespaces, self.semantic_state_instruction_matrix,
+                             self.semantic_task_source_groups)
 
         validate_domain_weights(self.semantic_domain_weights)
         validate_instruction_domain_weights(

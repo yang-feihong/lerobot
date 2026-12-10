@@ -148,14 +148,17 @@ class Supervisor:
         # This stdlib-only supervisor is also used on Python 3.10 training hosts.
         record = {"time": datetime.now(timezone.utc).isoformat(), **payload}  # noqa: UP017
         print("CUDA recovery: " + json.dumps(record), flush=True)
+        self.run_dir.mkdir(parents=True, exist_ok=True)
         with (self.run_dir / "cuda_recovery_events.jsonl").open("a") as stream:
             stream.write(json.dumps(record) + "\n")
 
     def run(
         self, initial_args: list[str], initial_pid: int | None = None, initial_log: Path | None = None
     ) -> int:
-        self.run_dir.mkdir(parents=True, exist_ok=True)
-        with (self.run_dir / ".cuda_recovery.lock").open("a") as lock:
+        # A fresh worker must create its own output directory. Reserving it here
+        # races cfg.validate() and triggers the intentional overwrite guard.
+        self.run_dir.parent.mkdir(parents=True, exist_ok=True)
+        with (self.run_dir.parent / ("." + self.run_dir.name + ".cuda_recovery.lock")).open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             args = initial_args
             restarts = 0

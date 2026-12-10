@@ -203,15 +203,18 @@ ssh_node() {
 }
 
 ensure_wandb_proxy() {
-  local node="$1"
+  local node="$1" required="${2:-false}"
   node_profile "${node}"
   [[ "${CLUSTER_WANDB_PROXY_ENABLED}" == true || "${CLUSTER_WANDB_PROXY_ENABLED}" == false ]] || {
     echo 'CLUSTER_WANDB_PROXY_ENABLED must be true or false' >&2; return 2;
   }
   [[ "${CLUSTER_WANDB_PROXY_ENABLED}" == true ]] || return 0
-  python3 "${plan_dir}/wandb_proxy.py" --ssh-config "${CLUSTER_SSH_CONFIG}" \
+  if ! python3 "${plan_dir}/wandb_proxy.py" --ssh-config "${CLUSTER_SSH_CONFIG}" \
     --host "${ssh_host}" --local-port "${CLUSTER_WANDB_PROXY_LOCAL_PORT}" \
-    --remote-port "${CLUSTER_WANDB_PROXY_REMOTE_PORT}"
+    --remote-port "${CLUSTER_WANDB_PROXY_REMOTE_PORT}"; then
+    [[ "${required}" != true ]] || return 1
+    echo "W&B network unavailable: continue training with local records; backfill will retry." >&2
+  fi
 }
 
 snapshot_file_list() {
@@ -222,10 +225,21 @@ snapshot_file_list() {
       training_plan/semantic_plan.py training_plan/semantic_training_presets.json \
       training_plan/training_profile.json src/lerobot/datasets/episode_split.py \
       src/lerobot/data_domains.py \
+      src/lerobot/semantic_tasks.py \
+      src/lerobot/utils/command_reference.py \
+      src/lerobot/policies/pi05/ee_reference_contract.py \
+      src/lerobot/policies/pi05/legacy_command_checkpoints.json \
+      src/lerobot/policies/pi05/command_memory.py \
+      src/lerobot/datasets/state_history_sampling.py \
+      src/lerobot/common/data_loader.py \
+      src/lerobot/common/distributed_failure.py \
+      src/lerobot/common/training_flight_recorder.py \
+      src/lerobot/scripts/pi05_sampling.py \
       src/lerobot/common/training_profile.py \
       src/lerobot/common/model_initialization.py \
       src/lerobot/common/distributed_preprocessing.py \
       src/lerobot/common/semantic_input_audit.py \
+      src/lerobot/common/wandb_sync.py \
       training_plan/dataset_release.py training_plan/resolve_dataset.py \
       training_plan/prepare_dataset.py training_plan/prepare_dataset.sh \
       training_plan/sync_training_release.py training_plan/wandb_proxy.py \
@@ -534,6 +548,20 @@ prepare_resume_io() {
   echo "${node}: resume I/O preflight OK (${container_user}, ${checkpoint})"
 }
 
+ensure_wandb_uploader() {
+  local node="$1" code="$2" proxy_args="$3" name existing
+  node_profile "${node}"
+  ssh_node "${node}" "test -f '${host_source}/${code#/workspace/source/}/src/lerobot/common/wandb_sync.py'" || return 0
+  name="${CLUSTER_CONTAINER_NAME}-wandb-backfill"
+  existing="$(ssh_node "${node}" "docker inspect '${name}' --format '{{.State.Status}}' 2>/dev/null || true")"
+  [[ "${existing}" != running ]] || return 0
+  if [[ -n "${existing}" ]]; then
+    ssh_node "${node}" "docker start '${name}' >/dev/null"
+    return
+  fi
+  ssh_node "${node}" "docker run -d --name '${name}' --restart unless-stopped --network host --user '${container_user}' ${proxy_args} -v '${host_model_data}/models/trained/pi05:/data/models/trained/pi05:rw' -v '${host_data}/lerobot/home:/data/lerobot/home:rw' -v '${host_source}:/workspace/source:ro' -w '${code}' -e PYTHONPATH='${code}/src' -e HOME=/data/lerobot/home -e CUDA_VISIBLE_DEVICES= -e NVIDIA_VISIBLE_DEVICES=void --entrypoint /lerobot/.venv/bin/python '${image}' -m lerobot.common.wandb_sync --watch-root /data/models/trained/pi05 >/dev/null"
+}
+
 run_task_container() {
   local node="$1" task="$2" mode="$3" gpu="$4" port="$5" checkpoint="${6:-}"
   local name code command_q existing model_mount proxy_args=""
@@ -572,6 +600,7 @@ run_task_container() {
     printf -v command_q '%q ' env "TRAINING_JOBS_FILE=${code}/${training_jobs_rel}" bash "${code}/training_plan/launch.sh" resume "${task}" "${gpu}" "${checkpoint}" "${port}"
   fi
   ssh_node "${node}" "mkdir -p '${host_model_data}/models/trained/pi05'; docker run -d --name '${name}' ${proxy_args} --user '${container_user}' --gpus all --ipc=host --shm-size=64g --stop-timeout=120 -v '${host_data}:/data:rw' -v '${host_hf_cache}:/data/lerobot/cache/huggingface:rw' ${model_mount} -v '${host_source}:/workspace/source:rw' -w '${code}' -e NVIDIA_DISABLE_REQUIRE=1 -e NVIDIA_REQUIRE_CUDA= -e LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64 -e PYTHONPATH='${code}/src' -e UV_PROJECT_ENVIRONMENT=/lerobot/.venv -e VIRTUAL_ENV=/lerobot/.venv -e LEROBOT_RUNTIME_BIN=/lerobot/.venv/bin -e LEROBOT_TRAIN_FOREGROUND=true -e PATH=/lerobot/.venv/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin -e HF_HOME=/data/lerobot/cache/huggingface -e HF_HUB_OFFLINE=1 -e HOME=/data/lerobot/home -e TZ=Asia/Shanghai '${image}' ${command_q} >/dev/null"
+  ensure_wandb_uploader "${node}" "${code}" "${proxy_args/--network host/}" || echo "W&B backfill container unavailable; local records are retained." >&2
   echo "${node}/${task}: started ${name} (${mode})"
 }
 
@@ -951,7 +980,7 @@ status() {
 validate_plan_resources
 
 case "${1:-}" in
-  proxy-up) ensure_wandb_proxy "${2:?NODE is required}" ;;
+  proxy-up) ensure_wandb_proxy "${2:?NODE is required}" true ;;
   proxy-resume-task) proxy_resume_task "${2:?TASK_ID is required}" ;;
   describe) describe ;;
   check)

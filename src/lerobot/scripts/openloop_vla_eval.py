@@ -265,6 +265,23 @@ def _unnormalize_model_action(normalized: torch.Tensor, postprocessor) -> torch.
     return _as_action_chunk(model_action.detach().cpu().to(torch.float32))
 
 
+def _history_reset_presets(dataset, policy_cfg, policy_path, explicit_path=None):
+    """Use evaluated recordings' proven history, not another dataset's labels."""
+    if not getattr(policy_cfg, "action_history_enabled", False):
+        return None
+    from lerobot.policies.pi05.action_history import RESET_TARGET_NAMES, action_history_schema
+    if not set(action_history_schema(policy_cfg)[0]) & set(RESET_TARGET_NAMES):
+        return None
+    from lerobot.datasets.reset_presets import ResetPresetCatalog
+    from lerobot.utils.reset_presets import PRESET_SIDECAR
+    path = Path(explicit_path) if explicit_path else dataset.root / "meta" / PRESET_SIDECAR
+    if explicit_path is None and not path.is_file():
+        path = policy_path / PRESET_SIDECAR
+    # Constructor verifies dataset hashes; never silently reuse a different
+    # dataset's episode numbers when evaluating a mixed-trained checkpoint.
+    return ResetPresetCatalog(path, policy_cfg.reset_preset_catalog, dataset_root=dataset.root)
+
+
 def _supervision_contract(policy_cfg: PreTrainedConfig, io_schema_enabled: bool) -> dict[str, Any]:
     if not io_schema_enabled:
         return {
@@ -281,6 +298,7 @@ def _supervision_contract(policy_cfg: PreTrainedConfig, io_schema_enabled: bool)
         "ee_dataset_semantics": action["ee_target_dataset_semantics"],
         "ee_representation": action["z1_representation"],
         "ee_delta_reference": action["ee_delta_reference"],
+        "ee_reference_fallback": action.get("ee_reference_fallback", "physical_state_v0"),
         "gripper_source": "dataset_action.gripper_target",
         "gripper_representation": action["gripper_target_representation"],
     }
@@ -416,7 +434,7 @@ def _reanchor_episode_plot_actions(
                 f"indices={ee_indices}, expected_dim={expected_ee_dim}"
             )
         if current_ee_anchor is None or np.asarray(current_ee_anchor).shape != (inference_count, 9):
-            raise ValueError("EE state-delta episode plots require one measured EE anchor per inference")
+            raise ValueError("EE state-delta episode plots require one selected EE reference per inference")
         anchors = torch.as_tensor(current_ee_anchor, dtype=result.dtype)
         ee_slice = slice(ee_indices[0], ee_indices[-1] + 1)
         absolute_targets = ee_reference_delta_to_absolute(
@@ -1350,6 +1368,8 @@ def main() -> None:
         ),
     )
     parser.add_argument("--video-backend", default="torchcodec")
+    parser.add_argument("--reset-preset-sidecar", type=Path, default=None,
+                        help="Audited reset history for the evaluated dataset; dataset hashes are verified.")
     parser.add_argument(
         "--plot-workers",
         type=int,
@@ -1472,7 +1492,10 @@ def main() -> None:
         )
     )
     if semantic_views_path is not None:
-        semantic_views = load_semantic_views(semantic_views_path)
+        semantic_views = load_semantic_views(
+            semantic_views_path, task_namespaces=checkpoint_dataset_config.get("semantic_task_namespaces", []),
+            task_source_groups=checkpoint_dataset_config.get("semantic_task_source_groups", {})
+        )
         expected_sha256 = getattr(policy_cfg, "semantic_view_manifest_sha256", None)
         if expected_sha256 is not None and semantic_views.sha256 != expected_sha256:
             raise ValueError(
@@ -1556,6 +1579,9 @@ def main() -> None:
     if io_schema_enabled:
         from lerobot.datasets.ee_frame_adapter import configure_dataset_ee_frame
         configure_dataset_ee_frame(dataset, policy_cfg.model_ee_frame or "legacy")
+    from lerobot.utils.command_reference import configure_command_reference
+    configure_command_reference(dataset, policy_cfg)
+    history_presets = _history_reset_presets(dataset, policy_cfg, policy_path, args.reset_preset_sidecar)
 
     dataset_action_dim = int(meta.features[ACTION]["shape"][0])
     dataset_action_names = _default_action_names(meta, dataset_action_dim)
@@ -1712,6 +1738,12 @@ def main() -> None:
         },
     )
 
+    # Capture the exact label reference once, before model normalization.
+    from lerobot.policies.pi05.processor_pi05 import Pi05ActionRepresentationProcessorStep
+    for processor_step in preprocessor.steps:
+        if isinstance(processor_step, Pi05ActionRepresentationProcessorStep):
+            processor_step.record_reference_anchor = True
+
     per_episode: dict[int, dict[str, list[Any]]] = defaultdict(
         lambda: {
             "frame_index": [],
@@ -1772,6 +1804,7 @@ def main() -> None:
                 batch = filtered
 
             if semantic_views is not None:
+                from lerobot.policies.pi05.ee_reference_contract import command_memory_enabled, command_lookup_frames
                 apply_semantic_views_to_batch(
                     batch,
                     semantic_views,
@@ -1780,6 +1813,8 @@ def main() -> None:
                     randomize=args.task_variant == "random",
                     view_kind_weights=checkpoint_semantic_view_kind_weights,
                     state_instruction_matrix=semantic_matrix,
+                    action_history_length=(command_lookup_frames(policy_cfg)
+                        if command_memory_enabled(policy_cfg) else 0),
                 )
             elif args.task_variant != "dataset":
                 apply_task_variants_to_batch(
@@ -1792,6 +1827,8 @@ def main() -> None:
             if args.task_override is not None:
                 batch["task"] = [args.task_override] * len(keep)
 
+            if history_presets is not None:
+                history_presets.attach_history(batch, policy_cfg)
             batch_episode_indices = batch["episode_index"].detach().cpu().view(-1).tolist()
             batch_frame_indices = batch["frame_index"].detach().cpu().view(-1).tolist()
             batch_tasks = batch.get("task")
@@ -1838,6 +1875,8 @@ def main() -> None:
                 else None
             )
             processed = preprocessor(batch)
+            if ee_plot_anchor_indices is not None:
+                current_ee_anchor = processed.pop("ee_reference_anchor").detach().cpu()
             for i, (episode_index, frame_index, task, raw_fingerprint) in enumerate(
                 zip(
                     batch_episode_indices,
@@ -2528,7 +2567,7 @@ def main() -> None:
         "plot_anchor_semantics": {
             "episode_and_rolling_chunk_plots": {
                 "b2_pose_delta": "episode_first_frame_command_integrated_se2_anchor",
-                "z1_ee_state_delta": "episode_first_frame_measured_ee_anchor",
+                "z1_ee_state_delta": "episode_first_inference_selected_ee_reference",
             },
             "single_chunk_plots": "each_inference_own_training_anchor",
             "metrics_and_csv": "checkpoint_training_representation",

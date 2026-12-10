@@ -146,6 +146,27 @@ def is_training_loss_metadata_update(saved: dict[str, Any], current: dict[str, A
     return saved_schema in supported and current_schema in supported and saved == current
 
 
+def is_ee_reference_fallback_metadata_update(saved: dict[str, Any], current: dict[str, Any]) -> bool:
+    """Explicit v0-to-v1 label correction; no tensor or other I/O changes."""
+    saved = json.loads(json.dumps(saved))
+    current = json.loads(json.dumps(current))
+    try:
+        old, new = saved["action"], current["action"]
+        if old.get("z1_representation") != "ee_state_delta":
+            return False
+        if old.pop("ee_reference_fallback", "physical_state_v0") != "physical_state_v0":
+            return False
+        if new.pop("ee_reference_fallback", None) != "supervision_mount_v1":
+            return False
+        if new.pop("ee_live_position_frame", None) != "physical_live_v1":
+            return False
+        if new.pop("ee_training_fallback", None) != "measured_state_in_supervision_installation":
+            return False
+        return saved == current
+    except (KeyError, TypeError):
+        return False
+
+
 def is_ee_supervision_metadata_update(saved: dict[str, Any], current: dict[str, Any]) -> bool:
     """Allow a source-only fork; tensor layout, anchors and all other I/O stay fixed."""
     saved = json.loads(json.dumps(saved))
@@ -293,6 +314,8 @@ class TrainPipelineConfig(HubMixin):
     resume: bool = False
     # Fresh configuration/optimizer/run; only trained model tensors and the step origin are reused.
     model_init_checkpoint: Path | None = None
+    # Reuse only completed, identity-checked preprocessing; no learned or optimizer state.
+    initialization_stats_path: Path | None = None
     reset_preset_sidecar: Path | None = None
     reset_preset_unknown_target_policy: str = DEFAULT_RESET_UNKNOWN_TARGET_POLICY
     # Resume model/optimizer state while intentionally rebuilding dataset-derived
@@ -302,6 +325,10 @@ class TrainPipelineConfig(HubMixin):
     # objective such as the flow-loss aggregation schema. This never permits
     # changes to the model tensor or deployment I/O contract.
     resume_with_updated_training_objective: bool = False
+    # Explicit input/label migration: retain tensors and training step, never
+    # silently reinterpret a checkpoint as an EE-only inference artifact.
+    resume_ee_reference_only: bool = False
+    ee_reference_migration: dict[str, Any] | None = None
     # `seed` is used for training (eg: model initialization, dataset shuffling)
     # AND for the evaluation environments.
     seed: int | None = 1000
@@ -435,6 +462,15 @@ class TrainPipelineConfig(HubMixin):
 
         saved_train_config = policy_dir / TRAIN_CONFIG_NAME
         if saved_train_config.is_file() and not self.resume_with_updated_dataset:
+            saved_dataset = json.loads(saved_train_config.read_text()).get("dataset", {})
+            if saved_dataset.get("semantic_task_namespaces", []) != self.dataset.semantic_task_namespaces:
+                raise ValueError("Resume task namespaces differ from checkpoint; explicitly fork with an updated dataset policy")
+            if saved_dataset.get("semantic_task_source_groups", {}) != self.dataset.semantic_task_source_groups:
+                raise ValueError("Resume task source groups differ from checkpoint; explicitly fork with an updated dataset policy")
+            if self.dataset.semantic_task_namespaces:
+                for key in ("semantic_state_instruction_matrix", "semantic_phase_weights"):
+                    if saved_dataset[key] != getattr(self.dataset, key):
+                        raise ValueError(f"Resume task sampling differs from checkpoint: {key}")
             saved_domains = json.loads(saved_train_config.read_text()).get("dataset", {}).get(
                 "semantic_domain_weights", {}
             )
@@ -448,6 +484,39 @@ class TrainPipelineConfig(HubMixin):
 
         if self.policy is not None:
             self.policy.pretrained_path = policy_dir
+            from lerobot.policies.pi05.ee_reference_contract import (
+                EE_ONLY, assert_checkpoint_inference_supported, is_reference_only_migration,
+            )
+            if self.resume_ee_reference_only:
+                source_policy = json.loads((policy_dir / "config.json").read_text())
+                if (not source_policy.get("action_history_enabled")
+                        or source_policy.get("ee_delta_reference") != "previous_command"):
+                    raise ValueError("EE-reference migration requires an existing command-reference projection")
+                if self.wandb.resume_training_run:
+                    raise ValueError("EE-reference migration must use a new run identity")
+                original_output = json.loads(saved_train_config.read_text()).get("output_dir")
+                if (self.output_dir is None or Path(self.output_dir).exists()
+                        or (original_output and Path(self.output_dir).resolve()==Path(original_output).resolve())):
+                    raise ValueError("EE-reference migration requires a new output directory")
+                self.policy.ee_reference_input_mode = EE_ONLY
+                self.policy.action_history_enabled = False
+                self.policy._ee_reference_migration_source = str(policy_dir)
+                import hashlib
+                source_step = json.loads((self.checkpoint_path / "training_state/training_step.json").read_text())["step"]
+                self.ee_reference_migration = {
+                    "format": "lerobot.ee_reference_migration.v1",
+                    "source_checkpoint": str(self.checkpoint_path),
+                    "source_step": source_step,
+                    "source_config_sha256": hashlib.sha256((policy_dir / "config.json").read_bytes()).hexdigest(),
+                    "source_metadata_sha256": hashlib.sha256((policy_dir / "pi05_deployment_metadata.json").read_bytes()).hexdigest(),
+                    "target_input_mode": EE_ONLY,
+                    "optimizer_scheduler_rng": "resume_unchanged",
+                    "command_ee_normalization": "preserve_saved",
+                    "dataset": "unchanged",
+                }
+                self.resume_with_updated_training_objective = True
+            elif getattr(self.policy, "type", None) == "pi05":
+                assert_checkpoint_inference_supported(policy_dir)
             deployment_metadata = getattr(self.policy, "deployment_metadata", None)
             if callable(deployment_metadata) and getattr(self.policy, "io_schema_resolved", False):
                 metadata_path = policy_dir / "pi05_deployment_metadata.json"
@@ -464,6 +533,17 @@ class TrainPipelineConfig(HubMixin):
                 self.policy.model_ee_frame = resume_ee_frame(requested_frame, saved_metadata)
                 self.policy.restore_camera_metadata(saved_metadata)
                 current_metadata = deployment_metadata()
+                from lerobot.policies.pi05.configuration_pi05 import PI05Config
+                if isinstance(self.policy, PI05Config):
+                    # Explicitly change only training augmentation. All other
+                    # metadata, dataset, optimizer and W&B identity stay strict.
+                    if parser.parse_arg("policy.state_history_augmentation") is not None:
+                        saved_state = saved_metadata["memory"]["state"]
+                        augmentation = current_metadata["memory"]["state"].get("training_augmentation")
+                        if augmentation is None:
+                            saved_state.pop("training_augmentation", None)
+                        else:
+                            saved_state["training_augmentation"] = augmentation
                 if "ee_frame_contract" in current_metadata:
                     saved_metadata = dict(saved_metadata, ee_frame_contract=EE_FRAME_CONTRACT,
                                           model_ee_frame=saved_frame, version=current_metadata["version"])
@@ -486,12 +566,21 @@ class TrainPipelineConfig(HubMixin):
                     and not self.wandb.resume_training_run
                     and is_ee_supervision_metadata_update(saved_metadata, current_metadata)
                 )
-                if not metadata_matches and not task_status_extension and not training_loss_update and not source_update:
+                reference_update = (
+                    self.resume_with_updated_dataset
+                    and self.resume_with_updated_training_objective
+                    and not self.wandb.resume_training_run
+                    and is_ee_reference_fallback_metadata_update(saved_metadata, current_metadata)
+                )
+                input_migration = self.resume_ee_reference_only and is_reference_only_migration(saved_metadata,current_metadata)
+                if not metadata_matches and not task_status_extension and not training_loss_update and not source_update and not reference_update and not input_migration:
                     raise ValueError("Resume checkpoint deployment metadata disagrees with policy config")
         if self.reward_model is not None:
             self.reward_model.pretrained_path = str(policy_dir)
 
     def validate(self) -> None:
+        if self.resume_ee_reference_only and not self.resume:
+            raise ValueError("EE-reference migration requires resume from a complete checkpoint")
         self._resolve_pretrained_from_cli()
 
         if self.policy is None and self.reward_model is None:

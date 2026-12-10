@@ -2,6 +2,14 @@
   "format": "lerobot.semantic_training_presets",
   "version": 1,
   "presets": {
+    "four_task_balanced": {
+      "task_groups": {
+        "push_door": {"weight": 1.0, "training_preset": "three_stage_plus_full"},
+        "pull_door": {"weight": 1.0, "training_preset": "pull_joint"},
+        "bin_grasp": {"weight": 1.0, "training_preset": "grasp"},
+        "external_grasp": {"weight": 1.0, "training_preset": "external_grasp_joint_plus_full"}
+      }
+    },
     "pull_stage1": {
       "state_weights": {"approach": 1.0},
       "state_instruction_matrix": {

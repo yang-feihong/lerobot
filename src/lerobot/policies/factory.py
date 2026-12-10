@@ -332,6 +332,13 @@ def make_pre_post_processors(
         # checkpoint that may contain them.
         if isinstance(policy_cfg, PI05Config):
             from .pi05 import processor_pi05 as _pi05_processor  # noqa: F401
+            if policy_cfg.policy_tokenizer_artifact_id is not None:
+                from .base_artifacts import artifact_uri
+                overrides = dict(kwargs.get("preprocessor_overrides") or {})
+                tokenizer = dict(overrides.get("tokenizer_processor") or {})
+                tokenizer.setdefault("tokenizer_name", artifact_uri(policy_cfg.policy_tokenizer_artifact_id))
+                overrides["tokenizer_processor"] = tokenizer
+                kwargs["preprocessor_overrides"] = overrides
 
         if isinstance(policy_cfg, GrootConfig):
             from .groot.processor_groot import make_groot_pre_post_processors_from_pretrained
@@ -567,6 +574,7 @@ def make_policy(
     *,
     verify_base_artifact_hashes: bool = True,
     initialize_pretrained_backbone: bool = True,
+    base_state_cache=None,
 ) -> PreTrainedPolicy:
     """
     Instantiate a policy model.
@@ -589,6 +597,8 @@ def make_policy(
                  Serving trusted local artifacts can disable this bulk I/O step.
         initialize_pretrained_backbone: Initialize PI05 backbone weights before
                  overwriting them from a checkpoint. Missing backbone keys fall back to initialized loading.
+        base_state_cache: Optional serving-worker cache of pristine PI05 base
+                 tensors. Training and ordinary policy loading do not use it.
 
     Returns:
         An instantiated and device-placed policy model.
@@ -868,6 +878,13 @@ def make_policy(
                 "the adapter was trained."
             )
 
+        if isinstance(cfg, PI05Config) and base_state_cache is not None:
+            from lerobot.policies.base_artifacts import load_manifest
+            base_state_cache.bind({
+                "policy_base": peft_config.base_model_name_or_path,
+                **({"mem_vit_base": cfg.mem_vit_checkpoint} if cfg.mem_vit_checkpoint else {}),
+            }, manifest=load_manifest(peft_pretrained_path))
+            kwargs["base_state_cache"] = base_state_cache
         policy = policy_cls.from_pretrained(**kwargs)
         policy = PeftModel.from_pretrained(
             policy,

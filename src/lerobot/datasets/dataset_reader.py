@@ -42,6 +42,7 @@ from .io_utils import (
     load_nested_dataset,
 )
 from .paired_image_source import PairedImageSource
+from .state_history_sampling import STATE_TIMES, StateHistorySamplingConfig
 from .temporal_history import RandomHistorySamplingConfig
 from .video_utils import decode_video_frames
 
@@ -69,6 +70,7 @@ class DatasetReader:
         mixed_sim_probability: float = 0.5,
         image_source_seed: int = 0,
         random_history_sampling: RandomHistorySamplingConfig | None = None,
+        state_history_sampling: StateHistorySamplingConfig | None = None,
     ):
         """Initialize the reader with metadata, filtering, and transform config.
 
@@ -103,10 +105,13 @@ class DatasetReader:
         self._depth_output_unit = depth_output_unit
         self._image_source = image_source
         self._random_history_sampling = random_history_sampling
+        self._state_history_sampling = state_history_sampling
+        self._state_history_rng = None
         self._random_history_rng: Random | None = None
         self._valid_frame_ranges: dict[int, tuple[tuple[int, int], ...]] | None = None
         self._semantic_catalog = None
         self.ee_frame_adapter = None
+        self.command_reference_adapter = None
         self._paired_image_source = None
         if image_source != "real":
             if sim_image_manifest is None or sim_image_root is None:
@@ -287,6 +292,24 @@ class DatasetReader:
                     raise KeyError(f"Random history feature {key!r} has no delta timestamps")
                 delta_indices[key] = sampled_indices
 
+        history_metadata = {}
+        history_state_pad = None
+        if self._state_history_sampling is not None:
+            sampling = self._state_history_sampling
+            if self._state_history_rng is None:
+                worker = torch.utils.data.get_worker_info()
+                worker_seed = torch.initial_seed() if worker is None else worker.seed
+                self._state_history_rng = Random(worker_seed ^ sampling.clock.seed ^ 0x53544154)
+            offsets, history_state_pad = sampling.sample(
+                self._state_history_rng,
+                max_history_frames=None if valid_start == ep_start else abs_idx - valid_start,
+            )
+            delta_indices = dict(delta_indices)
+            delta_indices["observation.state"] = offsets
+            history_metadata = {
+                STATE_TIMES: torch.tensor(offsets, dtype=torch.float32) / sampling.clock.fps,
+            }
+
         query_indices = {
             key: [max(ep_start, min(ep_end - 1, abs_idx + delta)) for delta in delta_idx]
             for key, delta_idx in delta_indices.items()
@@ -307,7 +330,9 @@ class DatasetReader:
             )
             for key, delta_idx in delta_indices.items()
         }
-        return query_indices, padding
+        if history_state_pad is not None:
+            padding["observation.state_is_pad"] |= history_state_pad
+        return query_indices, {**padding, **history_metadata}
 
     def _get_query_timestamps(
         self,
@@ -439,4 +464,6 @@ class DatasetReader:
 
         if self.ee_frame_adapter is not None:
             item = self.ee_frame_adapter.sample(item, ep_idx)
+        if self.command_reference_adapter is not None:
+            item = self.command_reference_adapter.sample(item, ep_idx)
         return item

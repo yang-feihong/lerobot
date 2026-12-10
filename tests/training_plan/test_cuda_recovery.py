@@ -314,11 +314,32 @@ def test_disabling_restart_still_propagates_error(run):
 
 
 def test_duplicate_supervisor_refused(run):
-    with (run / ".cuda_recovery.lock").open("a") as lock:
+    with (run.parent / ("." + run.name + ".cuda_recovery.lock")).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         result = subprocess.run(command(run, fake_entry(run)), capture_output=True, text=True, timeout=5)
     assert result.returncode == 2
     assert not (run / "count").exists()
+
+
+def test_fresh_supervisor_does_not_precreate_worker_output(tmp_path):
+    run = tmp_path / "fresh"
+    entry = tmp_path / "fresh.sh"
+    entry.write_text('test ! -e "' + str(run) + '" || exit 99\nmkdir "' + str(run) + '"\n')
+    result = subprocess.run(command(run, entry), capture_output=True, text=True, timeout=5)
+    assert result.returncode == 0, result.stderr
+    assert run.is_dir()
+
+
+def test_supervisor_does_not_bypass_existing_output_guard(tmp_path):
+    run = tmp_path / "existing"
+    run.mkdir()
+    marker = run / "user-data"
+    marker.write_text("preserve")
+    entry = tmp_path / "guard.sh"
+    entry.write_text('test ! -e "' + str(run) + '" || exit 99\n')
+    result = subprocess.run(command(run, entry), capture_output=True, text=True, timeout=5)
+    assert result.returncode == 99
+    assert marker.read_text() == "preserve"
 
 
 def test_real_shell_entrypoint_exec_adoption_and_resume(run, tmp_path):

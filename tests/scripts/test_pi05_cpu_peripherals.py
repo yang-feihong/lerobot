@@ -1,5 +1,4 @@
-from concurrent.futures import Future
-from threading import get_ident
+from threading import get_ident, Thread, Lock
 from types import SimpleNamespace
 from unittest.mock import Mock
 import math
@@ -124,7 +123,7 @@ def test_cpu_filter_unsupported_numpy_inputs_keep_torch_path(kind):
         assert actions.grad is not None
 
 
-def test_async_images_are_request_local_and_native_call_stays_on_caller(monkeypatch):
+def test_ready_images_are_request_local_and_native_call_stays_on_caller(monkeypatch):
     caller = get_ident()
     threads = []
     images = [torch.zeros(1, 3, 224, 224)]*2
@@ -133,7 +132,7 @@ def test_async_images_are_request_local_and_native_call_stays_on_caller(monkeypa
         return images, [torch.ones(1, dtype=torch.bool)]*2, None
     monkeypatch.setattr(apx, "preprocess_pi05_images", prepare)
     policy = apx.ApxInfPreparedPolicy()
-    policy.config = SimpleNamespace()
+    policy.config = SimpleNamespace(chunk_size=50,max_action_dim=32,output_features={"action":SimpleNamespace(shape=[10])})
     policy._rtc_inputs = Mock(return_value={})
     policy.runner = object()
     def native(*args):
@@ -143,30 +142,31 @@ def test_async_images_are_request_local_and_native_call_stays_on_caller(monkeypa
     batch = {OBS_LANGUAGE_TOKENS: torch.zeros(1, 200, dtype=torch.int64),
              OBS_LANGUAGE_ATTENTION_MASK: torch.ones(1, 200, dtype=torch.bool)}
     try:
-        future = policy.prepare_images_async(batch)
-        result = policy.predict_action_chunk(batch, prepared_images=future, noise=torch.zeros(1, 50, 32))
+        prepared = []
+        worker = Thread(target=lambda: prepared.append(policy.prepare_image_inputs(batch)))
+        worker.start()
+        worker.join(2)
+        assert not worker.is_alive()
+        result = policy.predict_action_chunk(batch, prepared_images=prepared[0], noise=torch.zeros(1, 50, 32))
         assert result.shape == (1, 50, 10)
         assert len(threads) == 1 and threads[0] != caller
-        failed = Future()
-        failed.set_exception(ValueError("image failed"))
-        with pytest.raises(ValueError, match="image failed"):
-            policy.predict_action_chunk(batch, prepared_images=failed)
     finally:
         policy.close()
-    assert policy._image_executor is None
+    assert policy.runner is None
+    assert not hasattr(policy, 'prepare_images_async')
 
 
-def test_rtc_input_error_cancels_unused_image_work():
+def test_rtc_input_error_does_not_prepare_another_frame():
     policy = apx.ApxInfPreparedPolicy()
     policy._rtc_inputs = Mock(side_effect=ValueError("bad prefix"))
-    future = Future()
+    policy.prepare_image_inputs=Mock()
     with pytest.raises(ValueError, match="bad prefix"):
-        policy.predict_action_chunk({}, prepared_images=future)
-    assert future.cancelled()
+        policy.predict_action_chunk({}, prepared_images=np.zeros((512,588),np.float32))
+    policy.prepare_image_inputs.assert_not_called()
 
 
 @pytest.mark.parametrize("seed", range(4))
-def test_promoted_fused_and_async_path_preserves_every_native_input(built_rgb, seed):
+def test_promoted_fused_and_ready_path_preserves_every_native_input(built_rgb, seed):
     rng = np.random.default_rng(seed)
     pixels = {"base": rng.integers(0, 256, (37, 59, 3), np.uint8),
               "wrist": rng.integers(0, 256, (61, 29, 3), np.uint8)}
@@ -180,9 +180,10 @@ def test_promoted_fused_and_async_path_preserves_every_native_input(built_rgb, s
     captured = []
     policy = apx.ApxInfPreparedPolicy()
     policy.config = SimpleNamespace(image_features={"base": None, "wrist": None},
+                                    chunk_size=50,max_action_dim=32,output_features={"action":SimpleNamespace(shape=[10])},
                                     image_resolution=(224, 224), mem_vit_enabled=False)
     policy.runner = object()
-    policy._rtc_inputs = lambda prefix, delay: {}
+    policy._rtc_inputs = lambda prefix, delay, horizon: {}
     def native(*args):
         captured.append([value.copy() if isinstance(value, np.ndarray) else value for value in args])
         return np.zeros((50, 32), dtype=np.float32)
@@ -190,37 +191,37 @@ def test_promoted_fused_and_async_path_preserves_every_native_input(built_rgb, s
     noise = torch.randn(1, 50, 32, generator=torch.Generator().manual_seed(seed))
     try:
         first = policy.predict_action_chunk(baseline, noise=noise)
-        future = policy.prepare_images_async(optimized)
-        second = policy.predict_action_chunk(optimized, noise=noise, prepared_images=future)
+        prepared = policy.prepare_image_inputs(optimized)
+        second = policy.predict_action_chunk(optimized, noise=noise, prepared_images=prepared)
         assert torch.equal(first, second)
         for original, actual in zip(captured[0][:4], captured[1][:4], strict=True):
             assert original.dtype == actual.dtype and original.shape == actual.shape
             assert original.tobytes() == actual.tobytes()
-        assert captured[0][1].shape == captured[0][2].shape == (1, 200)
+        # Compact V1 text is now finalized by preparation, not forward.
+        np.testing.assert_array_equal(captured[0][1], np.arange(123,dtype=np.uint32)[None])
+        np.testing.assert_array_equal(captured[0][2], np.ones((1,123),dtype=np.bool_))
         assert captured[0][4] == captured[1][4] == {}
     finally:
         policy.close()
 
 
-@pytest.mark.parametrize("device,mem,identity,unchanged,expected", [
-    ("cpu", False, True, True, True),
-    ("cuda", False, True, True, False),
-    ("cpu", True, True, True, False),
-    ("cpu", False, False, True, False),
-    ("cpu", False, True, False, False),
-])
+@pytest.mark.parametrize("identity,unchanged", [(True,True),(False,True),(True,False)])
 @pytest.mark.parametrize("failure", ["preprocess", "rtc"])
-def test_engine_async_guard_and_failure_cancellation(device, mem, identity, unchanged, expected, failure, monkeypatch):
-    future = Future()
+def test_engine_ready_input_guard_and_failure_propagation(identity, unchanged, failure, monkeypatch):
     class NativePolicy:
         config = SimpleNamespace(normalization_mapping={
             FeatureType.VISUAL: NormalizationMode.IDENTITY if identity else NormalizationMode.MEAN_STD})
-        prepare_images_async = Mock(return_value=future)
+        prepare_image_inputs = Mock(return_value=np.zeros((512,588),np.float32))
     engine = api.AsyncRTCPolicy.__new__(api.AsyncRTCPolicy)
+    engine._model_lock = Lock()
     engine.chunk_scheduling_mode = "RTC"
-    engine.device, engine.mem_enabled = torch.device(device), mem
+    engine.b2_action_representation = 'velocity'
+    engine.z1_action_representation = 'ee_delta'
+    engine._preparation_lock = Lock()
+    engine.camera_keys=()
     engine.policy = NativePolicy()
     engine._make_batch = lambda packet: {}
+    engine._postprocess_input_context = SimpleNamespace(capture=lambda:())
     def fail(*args):
         raise ValueError("preparation failed")
     engine.preprocessor = fail if failure == "preprocess" else lambda batch: batch
@@ -228,6 +229,5 @@ def test_engine_async_guard_and_failure_cancellation(device, mem, identity, unch
     monkeypatch.setattr(api, "images_are_unchanged", lambda _: unchanged)
     packet = SimpleNamespace(scheduling_mode="RTC", inference_delay_steps=4, source_steps_per_wall_second=50.)
     with pytest.raises(ValueError, match="preparation failed"):
-        engine._infer_unlocked(packet)
-    assert engine.policy.prepare_images_async.call_count == int(expected)
-    assert future.cancelled() == expected
+        engine._infer(packet)
+    assert engine.policy.prepare_image_inputs.call_count == int(identity and unchanged)

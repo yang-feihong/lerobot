@@ -9,6 +9,25 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve().parents[2] / "train_vla_pi05.sh"
 
 
+def test_resume_fork_forwards_explicit_joint_namespace_and_weighted_matrix(tmp_path):
+    pretrained = tmp_path/'old/checkpoints/050000/pretrained_model'; pretrained.mkdir(parents=True)
+    (pretrained/'train_config.json').write_text(json.dumps({'policy': {}}))
+    matrix = {'push_door::approach': {'push_door::goal_approach': {
+        'status': 'active', 'action_supervision': 'demonstrated', 'completion_boundary': 'goal_end'}}}
+    result = subprocess.run(['bash', str(SCRIPT), '--dry-run=true',
+        f'--output-root={tmp_path}/new', f'--resume-checkpoint={pretrained.parent}',
+        '--resume-new-run-name=joint', '--resume-with-updated-dataset=true',
+        '--semantic-task-namespaces=["push_door"]', '--semantic-phases=["push_door::approach"]',
+        '--semantic-task-source-groups={"push_door":["full_door_episode"]}',
+        '--semantic-phase-weights={"push_door::approach":0.16666666666666666}',
+        '--semantic-state-instruction-matrix=' + json.dumps(matrix)], capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+    flags = dict(arg.split('=', 1) for arg in shlex.split(result.stdout) if arg.startswith('--'))
+    assert json.loads(flags['--dataset.semantic_task_namespaces']) == ['push_door']
+    assert json.loads(flags['--dataset.semantic_task_source_groups']) == {'push_door': ['full_door_episode']}
+    assert json.loads(flags['--dataset.semantic_state_instruction_matrix']) == matrix
+
+
 def test_resume_can_fork_checkpoint_into_new_output_and_wandb_run(tmp_path: Path) -> None:
     checkpoint = tmp_path / "old_run/checkpoints/050000"
     pretrained = checkpoint / "pretrained_model"

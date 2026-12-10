@@ -7,6 +7,7 @@ from pathlib import Path
 import draccus
 from peft import get_peft_model_state_dict, set_peft_model_state_dict
 from safetensors.torch import load_file
+from lerobot.policies.pi05.ee_reference_contract import command_memory_enabled
 
 
 def initialize_model_weights(policy, checkpoint, *, resume=False):
@@ -34,10 +35,12 @@ def initialize_model_weights(policy, checkpoint, *, resume=False):
         "policy_tokenizer_sha256",
     )
     mismatches = [key for key in fields if source.get(key) != current.get(key)]
+    if source.get("ee_reference_fallback", "physical_state_v0") != current.get("ee_reference_fallback", "physical_state_v0"):
+        mismatches.append("ee_reference_fallback")
     if source.get("ee_delta_reference", "current_state") != current.get("ee_delta_reference", "current_state"):
         mismatches.append("ee_delta_reference")
-    source_history = source.get("action_history_enabled", False)
-    target_history = current.get("action_history_enabled", False)
+    source_history = command_memory_enabled(source)
+    target_history = command_memory_enabled(current)
     if source_history and not target_history:
         mismatches.append("action_history_enabled")
     if source_history and target_history:

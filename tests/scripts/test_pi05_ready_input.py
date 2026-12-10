@@ -155,6 +155,7 @@ def test_rtc_uses_explicit_runtime_reference_not_stale_execution_cursor(sequence
     engine.b2_action_representation, engine.z1_action_representation = 'velocity', 'ee_delta'
     previous = SimpleNamespace(sequence=sequence-1, source_step=source-offset, control_epoch=7,
         original=torch.arange(150, dtype=torch.float32).reshape(50,3))
+    engine._generated_reference = previous
     engine._latest_record = SimpleNamespace(sequence=sequence,control_epoch=7,source_step=source,
         original=torch.full((50,3),999.))
     engine._records = {sequence-1:previous,sequence-3: SimpleNamespace(original=torch.full((50,3), -100.))}

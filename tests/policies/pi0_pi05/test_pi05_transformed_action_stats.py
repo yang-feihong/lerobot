@@ -46,7 +46,15 @@ def test_updated_source_statistics_require_explicit_opt_in_and_same_schema():
 
 
 @pytest.mark.parametrize("source,delta", [("control_action", 0.02), ("recorded_action", 0.01)])
-def test_transformed_stats_follow_episode_deltas_and_active_endpoint_mask(tmp_path, source, delta) -> None:
+def test_transformed_stats_follow_episode_deltas_and_active_endpoint_mask(tmp_path, source, delta, monkeypatch) -> None:
+    from lerobot.policies.pi05 import transformed_action_stats as stats_module
+    reducer = stats_module._reduce_action_values
+
+    def contiguous_columns(parts, total):
+        assert all(block.flags.c_contiguous for column in parts for block in column)
+        return reducer(parts, total)
+
+    monkeypatch.setattr(stats_module, "_reduce_action_values", contiguous_columns)
     actions = np.zeros((6, 16), dtype=np.float32)
     actions[:, 5] = 1.0
     actions[:, 9] = 1.0

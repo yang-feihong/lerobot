@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
+import copy
 import logging
 import shutil
 from contextlib import contextmanager
@@ -325,7 +326,18 @@ def save_checkpoint(
             cfg.policy.mem_vit_base_weights_embedded = True
             cfg.policy.mem_vit_embedded_tensor_count = appended
         logging.info("Stored %d MEM-ViT base tensors in the PEFT checkpoint", appended)
+    if cfg.resume_ee_reference_only:
+        # The migration is consumed once. Automatic recovery of this newly
+        # trained checkpoint is an ordinary resume, not another migration.
+        cfg = copy.copy(cfg)
+        cfg.resume_ee_reference_only = False
+        cfg.resume_with_updated_training_objective = False
     cfg.save_pretrained(pretrained_dir)
+    migration = cfg.ee_reference_migration
+    if migration is not None:
+        if step <= migration["source_step"]:
+            raise ValueError("A migrated checkpoint must include a completed new optimizer step")
+        write_json(migration, pretrained_dir / "ee_reference_migration.json")
     if policy_uses_peft:
         # When using PEFT, policy.save_pretrained will only write the adapter weights + config, not the
         # policy config which we need for loading the model. In this case we'll write it ourselves.

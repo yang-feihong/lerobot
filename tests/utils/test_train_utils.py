@@ -162,7 +162,7 @@ def test_prune_checkpoints_accepts_missing_directory(tmp_path):
 @patch("lerobot.common.train_utils.save_training_state")
 def test_save_checkpoint(mock_save_training_state, tmp_path, optimizer):
     policy = Mock()
-    cfg = Mock()
+    cfg = Mock(resume_ee_reference_only=False, ee_reference_migration=None)
     save_checkpoint(tmp_path, 10, cfg, policy, optimizer)
     policy.save_pretrained.assert_called_once()
     cfg.save_pretrained.assert_called_once()
@@ -174,7 +174,7 @@ def test_save_checkpoint_peft(mock_save_training_state, tmp_path, optimizer):
     policy = Mock()
     policy.config = Mock()
     policy.config.save_pretrained = Mock()
-    cfg = Mock()
+    cfg = Mock(resume_ee_reference_only=False, ee_reference_migration=None)
     cfg.use_peft = True
     save_checkpoint(tmp_path, 10, cfg, policy, optimizer)
     policy.save_pretrained.assert_called_once()
@@ -197,7 +197,8 @@ def test_save_checkpoint_detects_peft_in_inherited_pi05_policy_config(
         (path / "adapter_model.safetensors").write_bytes(b"adapter")
 
     policy.save_pretrained.side_effect = save_adapter
-    cfg = SimpleNamespace(peft=None, policy=policy_config, save_pretrained=Mock())
+    cfg = SimpleNamespace(peft=None, policy=policy_config, save_pretrained=Mock(),
+                          resume_ee_reference_only=False, ee_reference_migration=None)
 
     save_checkpoint(tmp_path, 10, cfg, policy, optimizer)
 
@@ -320,7 +321,8 @@ def test_save_checkpoint_embeds_mem_base_weights(tmp_path, gathered, mode):
     policy.config.save_pretrained = Mock()
     supplied_state = {"base_model.model.vision_tower.weight": torch.ones(2)}
     policy.state_dict.return_value = supplied_state
-    cfg = SimpleNamespace(peft=object(), policy=policy.config, save_pretrained=Mock())
+    cfg = SimpleNamespace(peft=object(), policy=policy.config, save_pretrained=Mock(),
+                          resume_ee_reference_only=False, ee_reference_migration=None)
     with (
         patch("lerobot.common.train_utils._peft_modules_to_save_from_state_dict"),
         patch("lerobot.common.train_utils._append_peft_base_weights", return_value=1) as append,
@@ -386,7 +388,8 @@ def test_save_checkpoint_uses_portable_artifacts_without_embedding_mem_base(tmp_
             encoding="utf-8",
         )
 
-    cfg = SimpleNamespace(peft=object(), policy=policy_config, save_pretrained=save_train_config)
+    cfg = SimpleNamespace(peft=object(), policy=policy_config, save_pretrained=save_train_config,
+                          resume_ee_reference_only=False, ee_reference_migration=None)
     preprocessor = Mock()
 
     def save_preprocessor(path):

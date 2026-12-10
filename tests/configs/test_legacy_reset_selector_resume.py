@@ -33,7 +33,7 @@ def test_old_resume_accepts_only_missing_disabled_selector(tmp_path, monkeypatch
     )
     monkeypatch.setattr("lerobot.configs.train.parser.parse_arg",
                         lambda key: str(config_path) if key == "config_path" else None)
-    cfg = TrainPipelineConfig(dataset=DatasetConfig(repo_id="test"), policy=policy, resume=True)
+    cfg = TrainPipelineConfig(dataset=DatasetConfig(repo_id="test", semantic_domain_weights={}), policy=policy, resume=True)
     if change is None:
         cfg._resolve_resume_checkpoint()
         assert cfg.checkpoint_path == root.parent

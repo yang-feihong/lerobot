@@ -16,6 +16,40 @@ semantic_plan = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(semantic_plan)
 
 
+def test_four_task_preset_resolves_through_formal_plan_and_request(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "training_plan"))
+    from resolve_dataset import request_for_job
+    jobs = {"format": "lerobot.training_jobs", "version": 1, "jobs": {
+        "joint": {"data_recipe": "joint_manipulation", "training_preset": "four_task_balanced",
+                  "resources": {"node": "f", "gpu_ids": [0, 1], "main_process_port": 29999}}}}
+    path = tmp_path / "jobs.json"; path.write_text(json.dumps(jobs))
+    plan = semantic_plan.load_plan(PRESETS_PATH, path)
+    request = request_for_job(plan, 'joint')
+    assert request['task_namespaces'] == ['push_door', 'pull_door', 'bin_grasp', 'external_grasp']
+    assert sum(map(len, request['state_instruction_matrix'].values())) == 14
+    weights = request['state_weights']; matrix = request['state_instruction_matrix']
+    for task in request['task_namespaces']:
+        assert sum(weight * len(matrix[state]) for state, weight in weights.items()
+                   if state.startswith(task + '::')) == pytest.approx(1.)
+
+
+def test_initialization_statistics_do_not_change_dataset_request(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(REPO_ROOT / 'training_plan'))
+    from resolve_dataset import request_for_job
+    payload = json.loads(JOBS_PATH.read_text())
+    task_id = next(iter(payload['jobs']))
+    path = tmp_path / 'jobs.json'
+    path.write_text(json.dumps(payload))
+    before = request_for_job(semantic_plan.load_plan(PRESETS_PATH, path), task_id)
+    payload['jobs'][task_id]['initialization_stats_path'] = '/run/pi05_transformed_action_stats.json'
+    path.write_text(json.dumps(payload))
+    assert request_for_job(semantic_plan.load_plan(PRESETS_PATH, path), task_id) == before
+    payload['jobs'][task_id]['initialization_stats_path'] = 'relative.json'
+    path.write_text(json.dumps(payload))
+    with pytest.raises(ValueError, match='absolute container path'):
+        semantic_plan.load_plan(PRESETS_PATH, path)
+
+
 def test_inline_release_validation_does_not_require_a_preset_registry():
     payload = {"tasks": {"release": {"state_weights": {"approach": 1}, "state_instruction_matrix": {}}},
                "training_profile": {"memory_mode": "full_mem"}}

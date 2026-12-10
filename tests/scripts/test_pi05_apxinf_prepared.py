@@ -54,7 +54,7 @@ def test_cpu_patch_fusion_retains_resize_and_missing_camera_validation():
 
 def test_shared_boundary_uses_delivery_specific_conditioning(monkeypatch):
     policy = module.ApxInfPreparedPolicy()
-    policy.config = SimpleNamespace()
+    policy.config = SimpleNamespace(chunk_size=50,max_action_dim=32,output_features={"action":SimpleNamespace(shape=[10])})
     policy._rtc_inputs = Mock(return_value={"prefix":"explicit"})
     policy.runner = SimpleNamespace(_infer_patches=Mock(return_value=np.ones((50,32), np.float32)))
     images = [torch.arange(3*224*224, dtype=torch.float32).reshape(1,3,224,224)]*2
@@ -80,7 +80,7 @@ def test_no_legacy_loader_or_implicit_rtc():
 def test_ready_patches_are_identical_and_native_stays_on_inference_thread(monkeypatch):
     from threading import Thread, get_ident
     policy = module.ApxInfPreparedPolicy()
-    policy.config = SimpleNamespace()
+    policy.config = SimpleNamespace(chunk_size=50,max_action_dim=32,output_features={"action":SimpleNamespace(shape=[10])})
     policy._rtc_inputs = Mock(return_value={})
     policy.runner = SimpleNamespace(_infer_patches=Mock(return_value=np.ones((50,32), np.float32)))
     images = [torch.arange(3*224*224, dtype=torch.float32).reshape(1,3,224,224)]*2

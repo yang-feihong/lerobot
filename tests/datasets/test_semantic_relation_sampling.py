@@ -242,7 +242,7 @@ def test_pull_joint_plus_full_mixes_independent_stages_only_into_diagonal_cells(
         semantic_relation_sampling_groups(catalog, offsets[:-1], [1, 2, 3], state_instruction_matrix=matrix)
 
 
-@pytest.mark.parametrize("preset", sorted(PRESETS))
+@pytest.mark.parametrize("preset", sorted(name for name, value in PRESETS.items() if "task_groups" not in value))
 def test_every_preset_balances_actual_state_instruction_pairs_and_preserves_resume(preset):
     catalog, plan, length, matrix = make_plan(preset)
     cells = sum(len(row) for row in matrix.values())

@@ -71,9 +71,7 @@ def cfg_to_wandb_tags(cfg: TrainPipelineConfig, max_tag_length: int = 64) -> lis
     if cfg.dataset is not None:
         phases = list(cfg.dataset.semantic_phases)
         stages_present = {
-            _SEMANTIC_PHASE_STAGE_TAGS[phase]
-            for phase in phases
-            if phase in _SEMANTIC_PHASE_STAGE_TAGS
+            _SEMANTIC_PHASE_STAGE_TAGS[phase] for phase in phases if phase in _SEMANTIC_PHASE_STAGE_TAGS
         }
         stages = [stage for stage in ("stage1", "stage2", "stage3") if stage in stages_present]
         tags.extend(f"phase:{phase}" for phase in phases)
@@ -144,16 +142,21 @@ class WandBLogger:
         os.environ["WANDB_SILENT"] = "True"
         import wandb
 
+        self._wandb = wandb
+        self._local_recorder = None
+        self._wandb_custom_step_key: set[str] | None = None
+
         resume_training_run = cfg.resume and cfg.wandb.resume_training_run
         wandb_run_id = (
             cfg.wandb.run_id
             if resume_training_run and cfg.wandb.run_id
             else get_wandb_run_id_from_filesystem(self.log_dir)
             if resume_training_run
-            else None
+            else wandb.util.generate_id()
         )
         automatic_tags = cfg_to_wandb_tags(cfg) if self.cfg.add_tags else None
-        wandb.init(
+        cfg.wandb.run_id = wandb_run_id
+        init_args = dict(
             id=wandb_run_id,
             project=self.cfg.project,
             entity=self.cfg.entity,
@@ -177,6 +180,14 @@ class WandBLogger:
                 x_save_requirements=False,
             ),
         )
+        # "online" means eventual cloud synchronization, not a network
+        # prerequisite for training startup or checkpoint recovery.
+        if init_args["mode"] == "online":
+            from lerobot.common.wandb_sync import LocalWandB
+
+            self._local_recorder = LocalWandB(wandb, self.log_dir, init_args)
+        else:
+            wandb.init(**init_args)
         if automatic_tags is not None:
             # W&B may retain the old tag set when resuming an existing run.
             # Preserve tags edited in the UI while ensuring current semantic
@@ -187,20 +198,42 @@ class WandBLogger:
         # This is because we want to be able to resume the run from the wandb run id.
         cfg.wandb.run_id = run_id
         # Handle custom step key for rl asynchronous training.
-        self._wandb_custom_step_key: set[str] | None = None
-        self._wandb = wandb
         self._define_default_metrics()
-        logging.info(colored("Logs will be synced with wandb.", "blue", attrs=["bold"]))
+        logging.info(
+            colored(
+                "W&B records are local; online mode backfills the durable journal asynchronously.",
+                "blue",
+                attrs=["bold"],
+            )
+        )
         logging.info("W&B tags: %s", list(wandb.run.tags or ()))
-        logging.info(f"Track this run --> {colored(wandb.run.get_url(), 'yellow', attrs=['bold'])}")
+        if self._local_recorder is not None:
+            logging.info(
+                "W&B local journal: %s; cloud project=%s run=%s",
+                self._local_recorder.root,
+                self.cfg.project,
+                run_id,
+            )
+        else:
+            logging.info(f"Track this run --> {colored(wandb.run.get_url(), 'yellow', attrs=['bold'])}")
+
+    def _define_metric(self, name, **kwargs) -> None:
+        if self._local_recorder is not None:
+            self._local_recorder.record("metric", {"name": name, **kwargs})
+        self._wandb.define_metric(name, **kwargs)
+
+    def _log(self, data, step=None) -> None:
+        if self._local_recorder is not None:
+            self._local_recorder.record("log", data)
+        self._wandb.log(data, step=step)
 
     def _define_default_metrics(self) -> None:
         """Use explicit train/eval step axes so charts do not depend on wandb's internal _step."""
-        self._wandb.define_metric("train/step", hidden=True)
-        self._wandb.define_metric("train/*", step_metric="train/step")
-        self._wandb.define_metric("eval/step", hidden=True)
-        self._wandb.define_metric("eval/*", step_metric="eval/step")
-        self._wandb.define_metric("optimizer_step", hidden=True)
+        self._define_metric("train/step", hidden=True)
+        self._define_metric("train/*", step_metric="train/step")
+        self._define_metric("eval/step", hidden=True)
+        self._define_metric("eval/*", step_metric="eval/step")
+        self._define_metric("optimizer_step", hidden=True)
         for group in (
             "overview",
             "training_progress",
@@ -214,13 +247,19 @@ class WandBLogger:
             "sample_weighting",
             "policy_diagnostics",
         ):
-            self._wandb.define_metric(f"{group}/*", step_metric="optimizer_step")
-        self._wandb.define_metric("overview/train_loss", step_metric="optimizer_step", summary="min")
-        self._wandb.define_metric("overview/val_loss", step_metric="optimizer_step", summary="min")
+            self._define_metric(f"{group}/*", step_metric="optimizer_step")
+        self._define_metric("overview/train_loss", step_metric="optimizer_step", summary="min")
+        self._define_metric("overview/val_loss", step_metric="optimizer_step", summary="min")
 
     def update_config(self, d: dict, *, allow_val_change: bool = True) -> None:
         """Add runtime-derived metadata that is not known when wandb.init receives the CLI config."""
+        if self._local_recorder is not None:
+            self._local_recorder.record("config", {"d": d, "allow_val_change": allow_val_change})
         self._wandb.config.update(d, allow_val_change=allow_val_change)
+
+    def close(self) -> None:
+        if self._local_recorder is not None:
+            self._local_recorder.close(success=True)
 
     def log_policy(self, checkpoint_dir: Path):
         """Checkpoints the policy to wandb."""
@@ -257,6 +296,12 @@ class WandBLogger:
             )
             return
 
+        if self._local_recorder is not None:
+            files = {
+                name: self._local_recorder.snapshot(entry.local_path)
+                for name, entry in artifact.manifest.entries.items()
+            }
+            self._local_recorder.record("artifact", {"name": artifact_name, "files": files})
         self._wandb.log_artifact(artifact)
 
     def log_dict(
@@ -278,7 +323,7 @@ class WandBLogger:
             new_custom_key = f"{mode}/{custom_step_key}"
             if new_custom_key not in self._wandb_custom_step_key:
                 self._wandb_custom_step_key.add(new_custom_key)
-                self._wandb.define_metric(new_custom_key, hidden=True)
+                self._define_metric(new_custom_key, hidden=True)
 
         batch_data = {}
         for k, v in d.items():
@@ -301,17 +346,17 @@ class WandBLogger:
         if batch_data:
             if custom_step_key is not None:
                 batch_data[f"{mode}/{custom_step_key}"] = d[custom_step_key]
-                self._wandb.log(batch_data)
+                self._log(batch_data)
             else:
                 batch_data[f"{mode}/step"] = step
-                self._wandb.log(data=batch_data, step=step)
+                self._log(batch_data, step=step)
 
     def log_grouped_dict(self, d: dict[str, int | float], step: int) -> None:
         """Log pre-grouped metric paths on a shared optimizer-step axis."""
         batch_data = {key: value for key, value in d.items() if isinstance(value, int | float)}
         if batch_data:
             batch_data["optimizer_step"] = step
-            self._wandb.log(data=batch_data, step=step)
+            self._log(batch_data, step=step)
 
     def log_video(self, video_path: str, step: int, mode: str = "train"):
         if mode not in {"train", "eval"}:
@@ -319,3 +364,14 @@ class WandBLogger:
 
         wandb_video = self._wandb.Video(video_path, fps=self.env_fps, format="mp4")
         self._wandb.log({f"{mode}/video": wandb_video}, step=step)
+        if self._local_recorder is not None:
+            self._local_recorder.record(
+                "video",
+                {
+                    "path": self._local_recorder.snapshot(video_path),
+                    "fps": self.env_fps,
+                    "key": f"{mode}/video",
+                    "axis": f"{mode}/step",
+                    "step": step,
+                },
+            )

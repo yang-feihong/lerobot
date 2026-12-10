@@ -29,6 +29,7 @@ from .episode_split import load_recording_ids, split_episode_indices
 from .lerobot_dataset import LeRobotDataset
 from .multi_dataset import MultiLeRobotDataset
 from .semantic_views import SemanticViewCatalog, load_semantic_views
+from .state_history_sampling import resolve_state_history_sampling
 from .streaming_dataset import StreamingLeRobotDataset
 from .temporal_history import RandomHistorySamplingConfig
 
@@ -144,9 +145,11 @@ def resolve_delta_timestamps(
                 if getattr(cfg, "z1_action_representation", "ee_delta") == "ee_delta"
                 else []
             )
-            if bool(getattr(cfg, "action_history_enabled", False)):
+            from lerobot.policies.pi05.ee_reference_contract import command_memory_enabled, reference_only
+            if command_memory_enabled(cfg):
                 history_indices = state_history_delta_indices[:-1]
-                history_timestamps = [index / dataset_fps for index in history_indices]
+                history_timestamps = (model_steps_to_dataset_timestamps([-1]) if reference_only(cfg)
+                                      else [index / dataset_fps for index in history_indices])
                 delta_timestamps[key] = history_timestamps + target_timestamps + extra_target_timestamps
             else:
                 delta_timestamps[key] = target_timestamps + extra_target_timestamps
@@ -225,6 +228,7 @@ def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | MultiLeRobotDatas
         random_history_sampling = resolve_random_history_sampling(
             cfg.trainable_config, ds_meta, seed=cfg.seed
         )
+        state_history_sampling = resolve_state_history_sampling(cfg.trainable_config, ds_meta, seed=cfg.seed)
         if not cfg.dataset.streaming:
             dataset = LeRobotDataset(
                 cfg.dataset.repo_id,
@@ -243,10 +247,11 @@ def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | MultiLeRobotDatas
                 mixed_sim_probability=cfg.dataset.mixed_sim_probability,
                 image_source_seed=cfg.dataset.image_source_seed,
                 random_history_sampling=random_history_sampling,
+                state_history_sampling=state_history_sampling,
             )
         else:
-            if random_history_sampling is not None:
-                raise ValueError("Random MEM history intervals are not supported by streaming datasets")
+            if random_history_sampling is not None or state_history_sampling is not None:
+                raise ValueError("Random image/state history intervals are not supported by streaming datasets")
             dataset = StreamingLeRobotDataset(
                 cfg.dataset.repo_id,
                 root=cfg.dataset.root,
@@ -285,6 +290,8 @@ def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | MultiLeRobotDatas
             raise ValueError("EE frame adaptation requires the episode-aware non-streaming reader")
         from .ee_frame_adapter import configure_dataset_ee_frame
         configure_dataset_ee_frame(dataset, frame)
+    from lerobot.utils.command_reference import configure_command_reference
+    configure_command_reference(dataset, cfg.trainable_config)
     return dataset
 
 
@@ -302,7 +309,8 @@ def make_train_eval_datasets(
     )
 
     catalog = (
-        load_semantic_views(cfg.dataset.semantic_views_path)
+        load_semantic_views(cfg.dataset.semantic_views_path, task_namespaces=cfg.dataset.semantic_task_namespaces,
+                            task_source_groups=cfg.dataset.semantic_task_source_groups)
         if cfg.dataset.semantic_views_path is not None
         else None
     )
@@ -322,6 +330,15 @@ def make_train_eval_datasets(
             "recording_hash_v1 selected no validation recordings; add data or explicitly disable "
             "validation. Existing recording assignments are never forced to the other side."
         )
+
+    if cfg.dataset.semantic_task_namespaces:
+        for label, episodes in (("train", train_episodes), ("validation", eval_episodes)):
+            present = {segment.phase.split("::", 1)[0]
+                       for episode in episodes for segment in catalog.segments[episode]}
+            missing = set(cfg.dataset.semantic_task_namespaces) - present
+            if missing:
+                raise ValueError(f"Task-balanced {label} split is missing tasks: {sorted(missing)}; "
+                                 "add recordings, never move recording-hash assignments")
 
     logging.info(
         f"Train/eval split: {len(train_episodes)} train, {len(eval_episodes)} eval "
@@ -353,6 +370,9 @@ def make_train_eval_datasets(
         mixed_sim_probability=cfg.dataset.mixed_sim_probability,
         image_source_seed=cfg.dataset.image_source_seed,
         random_history_sampling=random_history_sampling,
+        state_history_sampling=resolve_state_history_sampling(
+            cfg.trainable_config, full_dataset.meta, seed=cfg.seed
+        ),
     )
 
     eval_dataset = LeRobotDataset(
@@ -384,4 +404,7 @@ def make_train_eval_datasets(
         configure_dataset_ee_frame(train_dataset, frame)
         configure_dataset_ee_frame(eval_dataset, frame)
         eval_dataset.meta.stats = train_dataset.meta.stats
+    from lerobot.utils.command_reference import configure_command_reference
+    configure_command_reference(train_dataset, cfg.trainable_config)
+    configure_command_reference(eval_dataset, cfg.trainable_config)
     return train_dataset, eval_dataset

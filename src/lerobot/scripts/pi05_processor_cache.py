@@ -1,11 +1,43 @@
 """Worker-local reuse of tokenized prompts and physical B2 action references."""
 
 from collections import OrderedDict
+from copy import copy
 
 import torch
 
+from lerobot.processor.relative_action_processor import AbsoluteActionsProcessorStep
+from lerobot.processor import UnnormalizerProcessorStep
+
 from lerobot.processor.tokenizer_processor import TokenizerProcessorStep
 from lerobot.types import TransitionKey
+
+
+class PostprocessInputContext:
+    """Keep source-frame relative-action references with each prepared input.
+
+    Preparation owns the original input steps. Output binds private shallow
+    snapshots to the paired output steps, so preparing a newer frame cannot
+    change an older prediction's absolute-action reconstruction.
+    """
+    def __init__(self, postprocessor):
+        self.pairs = tuple((step, step.relative_step) for step in postprocessor.steps
+                           if isinstance(step, AbsoluteActionsProcessorStep)
+                           and step.relative_step is not None)
+
+    def capture(self):
+        result = []
+        for output, source in self.pairs:
+            snapshot = copy(source)
+            state = source.get_cached_state()
+            if state is not None:
+                snapshot._last_state = state.detach().to('cpu', copy=True)
+            result.append((output, snapshot))
+        return tuple(result)
+
+    @staticmethod
+    def bind(context):
+        for output, snapshot in context:
+            output.relative_step = snapshot
 
 
 class TokenizedPromptCache:
@@ -46,6 +78,15 @@ def cache_tokenized_prompts(processor):
     for step in processor.steps:
         if isinstance(step, TokenizerProcessorStep):
             step._tokenize_text = TokenizedPromptCache(step)
+
+
+def isolate_action_unnormalizers(processor, device):
+    """Output and RTC must not move a shared normalizer's mutable tensor stats."""
+    steps = [step for step in processor.steps if isinstance(step, UnnormalizerProcessorStep)]
+    if len(steps) != 1:
+        raise ValueError(f'Expected one action unnormalizer, got {len(steps)}')
+    output = steps[0].to('cpu')
+    return output, copy(output).to(device)
 
 
 def bind_b2_reference_capture(processor, unnormalizer, action_names):

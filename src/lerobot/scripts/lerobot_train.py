@@ -43,6 +43,8 @@ from torch.optim import Optimizer
 from tqdm import tqdm
 
 from lerobot.common.distributed_preprocessing import run_main_process_preprocessing
+from lerobot.common.data_loader import training_worker_context
+from lerobot.common.training_flight_recorder import TrainingFlightRecorder, record_training_stage
 from lerobot.common.train_utils import (
     gather_fsdp_state_dicts,
     get_step_checkpoint_dir,
@@ -81,6 +83,7 @@ from lerobot.envs import close_envs, make_env, make_env_pre_post_processors
 from lerobot.jobs import submit_to_hf
 from lerobot.optim.factory import make_optimizer_and_scheduler
 from lerobot.policies import PreTrainedPolicy, make_policy, make_pre_post_processors
+from lerobot.policies.pi05.ee_reference_contract import command_memory_enabled, command_lookup_frames
 from lerobot.policies.pi05.b2_action_transform import EE_DELTA_VALID_KEY
 from lerobot.policies.pi05.configuration_pi05 import PI05Config
 from lerobot.policies.pi05.history_pause import augment_history_pause
@@ -91,6 +94,8 @@ from lerobot.policies.pi05.physical_validation import (
 from lerobot.policies.pi05.transformed_action_stats import (
     PI05_TRANSFORMED_ACTION_STATS_NAME,
     assert_transformed_action_stats_equal,
+    restore_immutable_resume_statistics,
+    restore_immutable_initialization_statistics,
     compute_transformed_action_stats,
     is_task_status_schema_extension,
     load_transformed_action_stats,
@@ -542,6 +547,7 @@ def update_policy(
 
     sync_context = nullcontext() if optimizer_step else accelerator.no_sync(policy)
     with sync_context:
+        record_training_stage("forward")
         # Let accelerator handle mixed precision
         with accelerator.autocast():
             if sample_weights is not None:
@@ -570,9 +576,11 @@ def update_policy(
 
         # Use accelerator's backward method. Scale the loss so accumulated gradients
         # match the mean-gradient semantics of a single larger batch.
+        record_training_stage("backward")
         accelerator.backward(loss / loss_scale)
 
     if optimizer_step:
+        record_training_stage("optimizer")
         # Clip gradients if specified
         if grad_clip_norm > 0:
             grad_norm = accelerator.clip_grad_norm_(policy.parameters(), grad_clip_norm)
@@ -1259,7 +1267,8 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
     cfg.validate()
 
     semantic_views = (
-        load_semantic_views(cfg.dataset.semantic_views_path)
+        load_semantic_views(cfg.dataset.semantic_views_path, task_namespaces=cfg.dataset.semantic_task_namespaces,
+                            task_source_groups=cfg.dataset.semantic_task_source_groups)
         if cfg.dataset.semantic_views_path is not None
         else None
     )
@@ -1378,6 +1387,8 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
         dataset, eval_dataset = make_train_eval_datasets(cfg)
 
     accelerator.wait_for_everyone()
+
+    flight_recorder = TrainingFlightRecorder(cfg.output_dir, accelerator.process_index)
 
     # Other ranks read from the shared copy populated by the main process.
     if not is_main_process:
@@ -1513,6 +1524,14 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
                 "state_instruction_matrix": cfg.dataset.semantic_state_instruction_matrix,
                 "phases": cfg.dataset.semantic_phases,
                 "phase_weights": cfg.dataset.semantic_phase_weights,
+                "task_namespaces": cfg.dataset.semantic_task_namespaces,
+                "task_source_groups": cfg.dataset.semantic_task_source_groups,
+                "task_probabilities": {
+                    task: sum(weight for state, weight in zip(
+                        relation_sampling.states, relation_sampling.group_weights, strict=True
+                    ) if state.startswith(task + "::"))
+                    for task in cfg.dataset.semantic_task_namespaces
+                } if relation_sampling is not None else {},
                 "source_weights": cfg.dataset.semantic_source_weights,
                 "domain_weights": cfg.dataset.semantic_domain_weights,
                 "domain_sampling_policy": "automatic_sim3_real1_available_per_cell"
@@ -1682,6 +1701,28 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
     ):
         output_stats_path = cfg.output_dir / PI05_TRANSFORMED_ACTION_STATS_NAME
         def measure_and_save_transformed_action_stats():
+            if cfg.resume:
+                restored = restore_immutable_resume_statistics(
+                    cfg.checkpoint_path / PRETRAINED_MODEL_DIR / PI05_TRANSFORMED_ACTION_STATS_NAME,
+                    dataset, policy.config, cfg, semantic_views=semantic_views,
+                    semantic_phases=cfg.dataset.semantic_phases,
+                    semantic_view_kind_weights=cfg.dataset.semantic_view_kind_weights,
+                    semantic_state_instruction_matrix=cfg.dataset.semantic_state_instruction_matrix,
+                )
+                if restored is not None:
+                    save_transformed_action_stats(restored, output_stats_path)
+                    logging.info("Reused checkpoint-local action normalization after immutable release, sampling, split and schema validation; no episode traversal")
+                    return restored
+            elif cfg.initialization_stats_path is not None:
+                restored = restore_immutable_initialization_statistics(
+                    cfg.initialization_stats_path, dataset, policy.config, cfg,
+                    semantic_views=semantic_views, semantic_phases=cfg.dataset.semantic_phases,
+                    semantic_view_kind_weights=cfg.dataset.semantic_view_kind_weights,
+                    semantic_state_instruction_matrix=cfg.dataset.semantic_state_instruction_matrix,
+                )
+                save_transformed_action_stats(restored, output_stats_path)
+                logging.info("Reused complete initialization statistics after immutable identity checks; fresh model/optimizer/run, no episode traversal")
+                return restored
             logging.info("Traversing continuous episodes for exact transformed-action statistics")
             measured_action_stats_payload = compute_transformed_action_stats(
                 dataset,
@@ -1703,10 +1744,12 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
                         f"statistics: {resume_stats_path}"
                     )
                 saved_action_stats_payload = load_transformed_action_stats(resume_stats_path)
-                if cfg.resume_with_updated_dataset:
+                if cfg.resume_with_updated_dataset or cfg.resume_ee_reference_only:
                     schema_matches = transformed_action_schemas_equal(
                         saved_action_stats_payload, measured_action_stats_payload,
                         allow_ee_source_update=(cfg.resume_with_updated_training_objective and not cfg.wandb.resume_training_run),
+                        allow_ee_reference_fallback_update=(cfg.resume_with_updated_training_objective and not cfg.wandb.resume_training_run),
+                        allow_ee_reference_input_update=cfg.resume_ee_reference_only,
                     )
                     task_complete_extension = is_task_status_schema_extension(
                         saved_action_stats_payload, measured_action_stats_payload
@@ -1721,9 +1764,10 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
                             "checkpoint model and optimizer state"
                         )
                     logging.warning(
-                        "Resuming with an explicitly updated dataset: replacing checkpoint transformed-action "
+                        "Resuming with explicitly updated preprocessing (%s): replacing checkpoint transformed-action "
                         "statistics (%d frames, %d episodes) with freshly measured statistics "
                         "(%d frames, %d episodes)",
+                        "EE reference input" if cfg.resume_ee_reference_only else "dataset",
                         saved_action_stats_payload["dataset"]["num_frames"],
                         saved_action_stats_payload["dataset"]["num_episodes"],
                         measured_action_stats_payload["dataset"]["num_frames"],
@@ -2233,6 +2277,7 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
         shuffle=shuffle and not cfg.dataset.streaming,
         sampler=sampler,
         pin_memory=device.type == "cuda",
+        multiprocessing_context=training_worker_context(device.type, cfg.num_workers),
         drop_last=False,
         collate_fn=collate_fn,
         prefetch_factor=cfg.prefetch_factor if cfg.num_workers > 0 else None,
@@ -2325,6 +2370,7 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
             shuffle=False,
             num_workers=cfg.num_workers,
             pin_memory=device.type == "cuda",
+            multiprocessing_context=training_worker_context(device.type, cfg.num_workers),
             drop_last=False,
             collate_fn=eval_collate_fn,
             prefetch_factor=cfg.prefetch_factor if cfg.num_workers > 0 else None,
@@ -2439,6 +2485,7 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
         output_dict = None
         optimizer.zero_grad()
         for accum_idx in range(cfg.gradient_accumulation_steps):
+            flight_recorder.begin(step, accum_idx)
             batch = next(dl_iter)
             for cam_key in dataset.meta.camera_keys:
                 if cam_key in batch and batch[cam_key].dtype == torch.uint8:
@@ -2459,8 +2506,8 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
                     randomize=cfg.dataset.random_semantic_view,
                     view_kind_weights=cfg.dataset.semantic_view_kind_weights,
                     state_instruction_matrix=cfg.dataset.semantic_state_instruction_matrix,
-                    action_history_length=(cfg.policy.state_num_frames - 1
-                        if getattr(cfg.policy, "action_history_enabled", False) else 0),
+                    action_history_length=(command_lookup_frames(cfg.policy)
+                        if command_memory_enabled(cfg.policy) else 0),
                 )
                 train_tracker.task_variant_applied = sum(semantic_counts.values()) - semantic_counts["hold"]
             selected_natural_language = list(batch["task"]) if semantic_input_audit is not None else None
@@ -2480,6 +2527,7 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
                 attach_semantic_view_loss_semantics(batch, semantic_views.semantic_names)
             else:
                 attach_loss_semantics(batch, episode_semantic_lookup, semantic_names)
+            flight_recorder.batch(batch)
             train_tracker.dataloading_s = time.perf_counter() - start_time
 
             train_tracker, output_dict = update_policy(
@@ -2576,8 +2624,8 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
                             randomize=True,
                             view_kind_weights=cfg.dataset.semantic_view_kind_weights,
                             state_instruction_matrix=cfg.dataset.semantic_state_instruction_matrix,
-                            action_history_length=(cfg.policy.state_num_frames - 1
-                                if getattr(cfg.policy, "action_history_enabled", False) else 0),
+                            action_history_length=(command_lookup_frames(cfg.policy)
+                                if command_memory_enabled(cfg.policy) else 0),
                         )
                     physical_groups = (
                         _physical_eval_groups(
@@ -2939,6 +2987,9 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
             preprocessor.push_to_hub(active_cfg.repo_id)
             postprocessor.push_to_hub(active_cfg.repo_id)
 
+    if is_main_process and wandb_logger:
+        wandb_logger.close()
+
     # Properly clean up the distributed process group
     accelerator.wait_for_everyone()
     accelerator.end_training()
@@ -2957,13 +3008,15 @@ def _remote_target_in_argv() -> bool:
 
 
 def main():
+    from lerobot.common.distributed_failure import run_training_cli
+
     register_third_party_plugins()
     if _remote_target_in_argv():
         # The policy device is resolved on the remote pod, not here, so silence the
         # client-side "Device '...' is not available" warning PreTrainedConfig emits
         # while parsing the config (it fires before train() can dispatch remotely).
         logging.getLogger("lerobot.configs.policies").setLevel(logging.ERROR)
-    train()
+    run_training_cli(train)
 
 
 if __name__ == "__main__":

@@ -55,14 +55,22 @@ class ImageTensorCache:
         device: torch.device,
         decode: Callable,
         resize: Callable,
-        max_cache_bytes: int = 64 * 1024 * 1024,
+        max_cache_bytes: int | None = None,
         max_pinned_bytes: int = 32 * 1024 * 1024,
     ):
+        device = torch.device(device)
+        if max_cache_bytes is None:
+            # Six-frame histories can span seconds at full camera rate. A
+            # fixed 64-entry cap thrashes despite an otherwise reusable cache.
+            # CPU staging gets a bounded 128 MiB budget; CUDA keeps 64 MiB.
+            max_cache_bytes = (128 if device.type == 'cpu' else 64) * 1024 * 1024
         if frames < 1 or min(resolution) < 1 or min(max_cache_bytes, max_pinned_bytes) < 0:
             raise ValueError("Invalid image cache dimensions or budgets")
         self.camera_keys, self.frames, self.resolution = camera_keys, frames, resolution
-        self.device, self.decode, self.resize = torch.device(device), decode, resize
-        self.capacity = min(64, max_cache_bytes // (3 * resolution[0] * resolution[1] * 4))
+        self.device, self.decode, self.resize = device, decode, resize
+        self.max_cache_bytes = max_cache_bytes
+        self.cache_bytes = 0
+        self.capacity = max_cache_bytes // (3 * resolution[0] * resolution[1] * 4)
         self.max_pinned_bytes = max_pinned_bytes
         self.cache = OrderedDict()
         self.buffers = {}
@@ -73,6 +81,21 @@ class ImageTensorCache:
 
     def clear(self):
         self.cache.clear()
+        self.cache_bytes = 0
+
+    def _remember(self, key, content, entry):
+        identity = key, content
+        size = len(content) + entry[1].numel() * entry[1].element_size()
+        if not self.capacity or size > self.max_cache_bytes:
+            return
+        previous = self.cache.pop(identity, None)
+        if previous is not None:
+            self.cache_bytes -= len(content) + previous[1].numel() * previous[1].element_size()
+        self.cache[identity] = entry
+        self.cache_bytes += size
+        while len(self.cache) > self.capacity or self.cache_bytes > self.max_cache_bytes:
+            (_camera, old_content), old_entry = self.cache.popitem(last=False)
+            self.cache_bytes -= len(old_content) + old_entry[1].numel() * old_entry[1].element_size()
 
     def _upload(self, key: str, images: list[np.ndarray]) -> torch.Tensor:
         shape = images[0].shape
@@ -145,11 +168,7 @@ class ImageTensorCache:
                     for content, image in zip(missing, resized, strict=True):
                         entry = new_images[0].shape, image.clone()
                         available[content] = entry
-                        if self.capacity:
-                            self.cache[key, content] = entry
-                            self.cache.move_to_end((key, content))
-                            while len(self.cache) > self.capacity:
-                                self.cache.popitem(last=False)
+                        self._remember(key, content, entry)
                 elif len({entry[0] for entry in available.values()}) != 1:
                     raise ValueError("Image shapes differ within one camera window")
                 frames = [available[content][1] for content in contents]

@@ -19,6 +19,7 @@ from lerobot.datasets.semantic_views import (
 from lerobot.utils.constants import ACTION, OBS_STATE
 
 from .action_history import command_reference_anchor
+from .ee_reference_contract import EE_ONLY, reference_only
 from .b2_action_transform import (
     ARM_TELEOP_INACTIVE_NAME,
     TASK_BLOCKED_NAME,
@@ -37,6 +38,30 @@ EE_VALID_TRANSITION_COUNT_KEYS = (
     "ee_active_non_reset_both_endpoints",
     "ee_all_transitions",
 )
+
+
+def _reduce_action_values(values_by_dimension: list[list[np.ndarray]], total_transitions: int) -> dict[str, np.ndarray]:
+    """Consume owned column blocks; keep only one reduction copy live at once."""
+    quantiles = (.01, .10, .50, .90, .99)
+    quantile_names = ("q01", "q10", "q50", "q90", "q99")
+    names = ("min", "max", "mean", "std", *quantile_names)
+    stats = {name: np.empty(len(values_by_dimension), dtype=np.float32) for name in names}
+    stats["count"] = np.asarray([total_transitions], dtype=np.int64)
+    for index, parts in enumerate(values_by_dimension):
+        logging.info("Transformed-action statistics: reducing column %d/%d",
+                     index + 1, len(values_by_dimension))
+        values = np.concatenate(parts)
+        parts.clear()
+        stats["min"][index] = values.min()
+        stats["max"][index] = values.max()
+        stats["mean"][index] = values.mean(dtype=np.float64)
+        stats["std"][index] = values.std(dtype=np.float64)
+        # Preserve scalar-quantile float32 interpolation exactly. Partition only
+        # this owned copy in place, avoiding another full column allocation.
+        for name, quantile in zip(quantile_names, quantiles, strict=True):
+            stats[name][index] = np.quantile(values, quantile, overwrite_input=True)
+        del values
+    return stats
 
 
 def transformed_action_stats_ee_valid_count(payload: dict[str, Any]) -> int:
@@ -77,6 +102,89 @@ def load_transformed_action_stats(path: str | Path) -> dict[str, Any]:
     return payload
 
 
+def restore_immutable_resume_statistics(
+    path, dataset, policy_config, training_config, *, semantic_views,
+    semantic_phases, semantic_view_kind_weights, semantic_state_instruction_matrix,
+):
+    """Reuse locked normalization only for an unchanged immutable training release."""
+    if not training_config.resume or training_config.resume_with_updated_dataset or training_config.resume_with_updated_training_objective:
+        return None
+    return _restore_immutable_statistics(
+        path, dataset, policy_config, training_config,
+        configuration_path=Path(path).with_name("train_config.json"),
+        semantic_views=semantic_views, semantic_phases=semantic_phases,
+        semantic_view_kind_weights=semantic_view_kind_weights,
+        semantic_state_instruction_matrix=semantic_state_instruction_matrix,
+    )
+
+
+def restore_immutable_initialization_statistics(path, dataset, policy_config, training_config, **semantic):
+    """Explicitly reuse completed preprocessing, never optimizer/model/run state."""
+    if training_config.resume or training_config.resume_with_updated_dataset or training_config.resume_with_updated_training_objective:
+        raise ValueError("Initialization statistics are only for a fresh, unchanged training objective")
+    result = _restore_immutable_statistics(
+        path, dataset, policy_config, training_config,
+        configuration_path=Path(path).with_name("initialization_config.json"), **semantic,
+    )
+    if result is None:
+        raise ValueError("Initialization statistics require an immutable release")
+    return result
+
+
+def _restore_immutable_statistics(
+    path, dataset, policy_config, training_config, *, configuration_path,
+    semantic_views, semantic_phases, semantic_view_kind_weights, semantic_state_instruction_matrix,
+):
+    root = Path(dataset.root).resolve()
+    if root.parent.parent.name != "release_history" or len(root.name) != 64 or any(c not in "0123456789abcdef" for c in root.name):
+        return None
+    saved = load_transformed_action_stats(path)
+    recorded = saved["dataset"]
+    if Path(recorded["root"]).resolve() != root or recorded["repo_id"] != str(dataset.repo_id):
+        raise ValueError("Checkpoint statistics immutable dataset identity changed")
+    expected = {
+        "semantic_view_sha256": semantic_views.sha256 if semantic_views is not None else None,
+        "semantic_phases": list(semantic_phases or []),
+        "semantic_view_kind_weights": dict(semantic_view_kind_weights or {}),
+        "semantic_state_instruction_matrix": dict(semantic_state_instruction_matrix or {}),
+    }
+    for key, value in expected.items():
+        if recorded[key] != value:
+            raise ValueError(f"Checkpoint statistics provenance changed: {key}")
+    previous = json.loads(Path(configuration_path).read_text())
+    current = training_config.to_dict()
+    if previous["dataset"].get("semantic_task_namespaces", []) != current["dataset"].get("semantic_task_namespaces", []):
+        raise ValueError("Checkpoint statistics task namespaces changed")
+    if previous["dataset"].get("semantic_task_source_groups", {}) != current["dataset"].get("semantic_task_source_groups", {}):
+        raise ValueError("Checkpoint statistics task source groups changed")
+    if previous["seed"] != current["seed"]:
+        raise ValueError("Checkpoint statistics split seed changed")
+    for key in (
+        "episodes", "eval_split", "random_semantic_view", "semantic_exclude_incomplete_static_starts",
+        "semantic_phase_weights", "semantic_source_weights", "semantic_domain_weights", "semantic_instruction_domain_weights",
+    ):
+        if previous["dataset"][key] != current["dataset"][key]:
+            raise ValueError(f"Checkpoint statistics sampling identity changed: {key}")
+    if previous["policy"]["chunk_size"] != policy_config.chunk_size:
+        raise ValueError("Checkpoint statistics action chunk size changed")
+    validate_transformed_action_stats(saved, dataset, policy_config)
+    width = len(policy_config.action_feature_names)
+    values = saved["stats"][ACTION]
+    for key in ("min", "max", "mean", "std", "q01", "q10", "q50", "q90", "q99"):
+        array = np.asarray(values[key])
+        if array.shape != (width,) or not np.isfinite(array).all():
+            raise ValueError(f"Invalid checkpoint normalization statistic: {key}")
+    ordered = np.asarray([values[key] for key in ("min", "q01", "q10", "q50", "q90", "q99", "max")])
+    if (np.diff(ordered, axis=0) < 0).any() or (np.asarray(values["std"]) < 0).any():
+        raise ValueError("Invalid checkpoint normalization ranges")
+    count = saved["counts"]["all_transitions"]
+    dimensions = np.asarray(saved["counts"]["per_dimension"])
+    if count <= 0 or dimensions.shape != (width,) or (dimensions <= 0).any() or values["count"] != [count]:
+        raise ValueError("Invalid checkpoint normalization counts")
+    transformed_action_stats_ee_valid_count(saved)
+    return saved
+
+
 def is_task_complete_schema_extension(saved: dict[str, Any], measured: dict[str, Any]) -> bool:
     """Return whether measured only appends task_complete to the saved action schema."""
     saved_schema = dict(saved["schema"])
@@ -95,7 +203,7 @@ def is_task_complete_schema_extension(saved: dict[str, Any], measured: dict[str,
     )
 
 
-def transformed_action_schemas_equal(saved: dict[str, Any], measured: dict[str, Any], *, allow_ee_source_update: bool = False) -> bool:
+def transformed_action_schemas_equal(saved: dict[str, Any], measured: dict[str, Any], *, allow_ee_source_update: bool = False, allow_ee_reference_fallback_update: bool = False, allow_ee_reference_input_update: bool = False) -> bool:
     """Compare schemas after the explicit pre-task-blocked metadata migration."""
     saved_schema = dict(saved["schema"])
     measured_schema = dict(measured["schema"])
@@ -103,6 +211,20 @@ def transformed_action_schemas_equal(saved: dict[str, Any], measured: dict[str, 
     measured_schema.setdefault("model_ee_frame", "legacy")
     saved_schema.setdefault("include_task_blocked", False)
     measured_schema.setdefault("include_task_blocked", False)
+    saved_schema.setdefault("ee_reference_fallback", "physical_state_v0")
+    measured_schema.setdefault("ee_reference_fallback", "physical_state_v0")
+    if allow_ee_reference_input_update:
+        if measured_schema.get("ee_reference_input_mode") != EE_ONLY:
+            return False
+        for key in ("ee_reference_input_mode", "ee_reference_history_stride", "ee_reference_history_length", "ee_reference_selection"):
+            saved_schema[key] = measured_schema[key]
+    if allow_ee_reference_fallback_update and saved_schema["ee_reference_fallback"] != measured_schema["ee_reference_fallback"]:
+        if (saved_schema["ee_reference_fallback"] != "physical_state_v0"
+                or measured_schema["ee_reference_fallback"] != "supervision_mount_v1"
+                or saved_schema.get("z1_representation") != "ee_state_delta"
+                or saved_schema.get("ee_supervision_source") != measured_schema.get("ee_supervision_source")):
+            return False
+        saved_schema["ee_reference_fallback"] = "supervision_mount_v1"
     if allow_ee_source_update:
         old = saved_schema.get('ee_supervision_source', 'control_action')
         new = measured_schema.get('ee_supervision_source', 'control_action')
@@ -149,14 +271,26 @@ def validate_transformed_action_stats(payload: dict[str, Any], dataset, config) 
                 f"saved={dataset_record.get(key)!r}, current={expected!r}"
             )
     saved_schema = payload["schema"]
+    if saved_schema.get("ee_reference_fallback", "physical_state_v0") != getattr(config, "ee_reference_fallback", "physical_state_v0"):
+        raise ValueError("Transformed-action statistics EE fallback semantics mismatch")
+    if (getattr(config, "ee_reference_fallback", "physical_state_v0") == "supervision_mount_v1"
+            and config.z1_action_representation == "ee_state_delta" and config.ee_supervision_source == "recorded_action"):
+        from lerobot.utils.command_reference import EpisodeCommandReference
+        if dataset_record.get("command_reference_mounts_sha256") != EpisodeCommandReference(dataset).metadata_sha256:
+            raise ValueError("Command reference mount metadata changed")
     reference = getattr(config, "ee_delta_reference", "current_state")
     if saved_schema.get("ee_delta_reference", "current_state") != reference:
         raise ValueError("Transformed-action statistics EE delta reference mismatch")
-    if reference == "previous_command" and saved_schema.get("ee_reference_history_stride") != config.state_history_frame_stride:
+    expected_stride = round(float(dataset.meta.fps)/float(config.control_frequency_hz)) if reference_only(config) else getattr(config, "state_history_frame_stride", None)
+    expected_length = 1 if reference_only(config) else getattr(config, "state_num_frames", 1) - 1
+    expected_selection = "previous_active_else_state_v1" if reference_only(config) else "last_valid_visible_v1"
+    if saved_schema.get("ee_reference_input_mode", "legacy_history") != getattr(config, "ee_reference_input_mode", "legacy_history"):
+        raise ValueError("Transformed-action statistics input protocol mismatch")
+    if reference == "previous_command" and saved_schema.get("ee_reference_history_stride") != expected_stride:
         raise ValueError("Transformed-action statistics EE reference sampling interval mismatch")
     if reference == "previous_command" and (
-        saved_schema.get("ee_reference_selection") != "last_valid_visible_v1"
-        or saved_schema.get("ee_reference_history_length") != config.state_num_frames - 1
+        saved_schema.get("ee_reference_selection") != expected_selection
+        or saved_schema.get("ee_reference_history_length") != expected_length
     ):
         raise ValueError("Transformed-action statistics EE reference history selection mismatch")
     adapter = getattr(getattr(dataset, "reader", None), "ee_frame_adapter", None)
@@ -313,6 +447,11 @@ def compute_transformed_action_stats(
         )
 
     schema = action_schema_kwargs(config)
+    reference_geometry = None
+    if (getattr(config, "ee_reference_fallback", "physical_state_v0") == "supervision_mount_v1"
+            and config.z1_action_representation == "ee_state_delta" and config.ee_supervision_source == "recorded_action"):
+        from lerobot.utils.command_reference import EpisodeCommandReference
+        reference_geometry = EpisodeCommandReference(dataset)
     name_fn = (
         b2_pose_delta_action_names
         if config.b2_action_representation == "pose_delta"
@@ -397,7 +536,9 @@ def compute_transformed_action_stats(
         for index in range(len(action_names)):
             selected = transformed_np[ee_valid_np, index] if index in ee_indices else transformed_np[:, index]
             if selected.size:
-                values_by_dimension[index].append(selected.astype(np.float32, copy=False))
+                # Column views otherwise retain the entire transformed matrix,
+                # including sibling columns, until every reduction has finished.
+                values_by_dimension[index].append(np.ascontiguousarray(selected, dtype=np.float32))
                 counts_by_dimension[index] += selected.size
 
     for processed, (episode_index, frame_indices, actions_np, states_np) in enumerate(_episode_arrays(dataset), 1):
@@ -451,15 +592,22 @@ def compute_transformed_action_stats(
                     if states_np is None or not config.ee_state_anchor_indices:
                         raise ValueError("ee_state_delta statistics require resolved EE state indices")
                     ee_state_anchor = torch.from_numpy(states_np[starts][:, config.ee_state_anchor_indices])
+                    if reference_geometry is not None:
+                        from lerobot.utils.command_reference import command_space_state
+                        source_names = dataset.meta.features["observation.state"]["names"]
+                        rp = [source_names.index(name) for name in ("b2_trunk_roll", "b2_trunk_pitch")]
+                        ee_state_anchor = command_space_state(
+                            ee_state_anchor, torch.from_numpy(states_np[starts][:, rp]),
+                            torch.from_numpy(np.broadcast_to(reference_geometry.deltas[episode_index], (len(starts), 3)).copy()))
                     if getattr(config, "ee_delta_reference", "current_state") == "previous_command":
-                        history_offsets = np.arange(config.state_num_frames - 1, 0, -1)
-                        previous = starts[:, None] - history_offsets[None, :] * config.state_history_frame_stride
+                        history_offsets = np.arange(1 if reference_only(config) else config.state_num_frames - 1, 0, -1)
+                        previous = starts[:, None] - history_offsets[None, :] * (stride if reference_only(config) else config.state_history_frame_stride)
                         historical = select_dataset_action_supervision(
                             torch.from_numpy(actions_np[np.maximum(previous, 0)]),
                             source=config.ee_supervision_source,
                         )
                         valid = torch.from_numpy(previous >= 0)
-                        if config.action_history_ee_semantics in {"active_only_v1", "mode_reset_target_v2"}:
+                        if reference_only(config) or config.action_history_ee_semantics in {"active_only_v1", "mode_reset_target_v2"}:
                             valid = valid & (historical[..., 3:5] < .5).all(dim=-1)
                         ee_state_anchor = command_reference_anchor(ee_state_anchor, historical[..., 5:14], valid)
                 transformed = encode_b2_action_chunk(
@@ -518,17 +666,7 @@ def compute_transformed_action_stats(
         )
 
     logging.info("Transformed-action statistics: traversal complete, reducing %d window points", total_transitions)
-    arrays = [np.concatenate(parts) for parts in values_by_dimension]
-    stats: dict[str, Any] = {
-        "min": np.asarray([array.min() for array in arrays], dtype=np.float32),
-        "max": np.asarray([array.max() for array in arrays], dtype=np.float32),
-        "mean": np.asarray([array.mean(dtype=np.float64) for array in arrays], dtype=np.float32),
-        "std": np.asarray([array.std(dtype=np.float64) for array in arrays], dtype=np.float32),
-        "count": np.asarray([total_transitions], dtype=np.int64),
-    }
-    for quantile, name in ((0.01, "q01"), (0.10, "q10"), (0.50, "q50"), (0.90, "q90"), (0.99, "q99")):
-        stats[name] = np.asarray([np.quantile(array, quantile) for array in arrays], dtype=np.float32)
-        logging.info("Transformed-action statistics: exact %s complete", name)
+    stats = _reduce_action_values(values_by_dimension, total_transitions)
 
     categorical_names = {ARM_TELEOP_INACTIVE_NAME, "arm_reset", TASK_COMPLETE_NAME, TASK_BLOCKED_NAME}
     for index, name in enumerate(action_names):
@@ -555,6 +693,8 @@ def compute_transformed_action_stats(
         "format": "lerobot.pi05.transformed_action_stats",
         "version": 1,
         "dataset": {
+            **({"command_reference_mounts_sha256": reference_geometry.metadata_sha256}
+               if reference_geometry is not None else {}),
             **({"ee_frames_sha256": dataset.reader.ee_frame_adapter.metadata_sha256}
                if getattr(getattr(dataset, "reader", None), "ee_frame_adapter", None) is not None else {}),
             "root": str(dataset.root),
@@ -569,11 +709,14 @@ def compute_transformed_action_stats(
         },
         "schema": {
             **schema,
+            **({"ee_reference_fallback": config.ee_reference_fallback}
+               if getattr(config, "ee_reference_fallback", "physical_state_v0") != "physical_state_v0" else {}),
             **({"ee_delta_reference": config.ee_delta_reference,
-                "ee_reference_history_stride": config.state_history_frame_stride,
-                "ee_reference_history_length": config.state_num_frames - 1,
-                "ee_reference_selection": "last_valid_visible_v1"}
+                "ee_reference_history_stride": stride if reference_only(config) else config.state_history_frame_stride,
+                "ee_reference_history_length": 1 if reference_only(config) else config.state_num_frames - 1,
+                "ee_reference_selection": "previous_active_else_state_v1" if reference_only(config) else "last_valid_visible_v1"}
                if getattr(config, "ee_delta_reference", "current_state") == "previous_command" else {}),
+            **({"ee_reference_input_mode": EE_ONLY} if reference_only(config) else {}),
             **({"model_ee_frame": config.model_ee_frame} if config.model_ee_frame is not None else {}),
             "ee_target_dataset_semantics": config.ee_target_dataset_semantics,
             "ee_delta_supervision_mode": config.ee_delta_supervision_mode,

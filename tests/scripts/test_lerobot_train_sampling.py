@@ -563,6 +563,7 @@ def test_cell_balanced_boolean_priors_follow_pair_counts_not_available_view_coun
         (),
         (0,),
         {0: (SemanticSegment("approach", 0, 5),)},
+        episode_domains={0: "real"},
     )
     matrix = {
         "approach": {

@@ -93,6 +93,11 @@ class PI05Config(PreTrainedConfig):
     z1_action_representation: str = "ee_delta"  # "ee_delta" or "ee_state_delta"
     # Fixed-anchor ee_state_delta only: use the last model-visible history command.
     ee_delta_reference: str = "current_state"  # or "previous_command"
+    # Old checkpoints omit this field. Fresh formal training opts into v1.
+    ee_reference_fallback: str = "physical_state_v0"
+    # Missing in historical configs: retain their full temporal command inputs.
+    # Fresh formal runs explicitly select ee_reference_only_v1 instead.
+    ee_reference_input_mode: str = "legacy_history"
     # None preserves historical checkpoint loading. Fresh training resolves it to physical.
     model_ee_frame: str | None = None
     ee_delta_rotation_representation: str = "rot6d"  # "rot6d" or "rotvec"
@@ -261,6 +266,8 @@ class PI05Config(PreTrainedConfig):
     state_num_frames: int = 13
     state_history_frame_stride: int = 1
     state_history_frame_interval_seconds: float = 0.04
+    # Opt-in for compatibility with saved models; fresh shell training enables it.
+    state_history_augmentation: bool = False
     action_history_enabled: bool = False
     # Training-only ideal pause, measured in state-history intervals; zero is a no-op.
     history_pause_max_steps: int = 0
@@ -534,6 +541,10 @@ class PI05Config(PreTrainedConfig):
             raise ValueError(
                 f"state_action_encoding must be 'text' or 'continuous', got {self.state_action_encoding!r}"
             )
+        if self.state_history_augmentation and self.state_action_encoding != "continuous":
+            raise ValueError("state_history_augmentation requires continuous state encoding")
+        if self.state_history_augmentation and self.history_pause_max_steps > 0:
+            raise ValueError("Random history timing cannot be combined with fixed-clock pause augmentation")
         if self.state_num_frames < 1:
             raise ValueError(f"state_num_frames must be >= 1, got {self.state_num_frames}")
         if self.state_history_frame_stride < 1:
@@ -549,14 +560,24 @@ class PI05Config(PreTrainedConfig):
             raise ValueError("history_pause_max_steps must be a nonnegative integer")
         if self.history_pause_max_steps > 0 and not self.action_history_enabled:
             raise ValueError("history_pause_max_steps requires action_history_enabled=true")
-        if self.action_history_enabled and self.state_action_encoding != "continuous":
+        from .ee_reference_contract import EE_ONLY, LEGACY, command_memory_enabled, reference_only
+        if self.ee_reference_input_mode not in {LEGACY, EE_ONLY}:
+            raise ValueError("Unknown EE reference input protocol")
+        if reference_only(self) and self.action_history_enabled:
+            raise ValueError("EE-reference-only inputs require action_history_enabled=false")
+        if reference_only(self) and (self.ee_delta_reference != "previous_command"
+                                    or self.z1_action_representation != "ee_state_delta"):
+            raise ValueError("EE-reference-only requires previous_command ee_state_delta")
+        if command_memory_enabled(self) and self.state_action_encoding != "continuous":
             raise ValueError("action_history_enabled requires state_action_encoding='continuous'")
-        if self.action_history_enabled and self.state_num_frames < 2:
+        if command_memory_enabled(self) and self.state_num_frames < 2:
             raise ValueError("action_history_enabled requires state_num_frames >= 2")
         if self.ee_delta_reference not in {"current_state", "previous_command"}:
             raise ValueError(f"Unsupported ee_delta_reference: {self.ee_delta_reference!r}")
+        if self.ee_reference_fallback not in {"physical_state_v0", "supervision_mount_v1"}:
+            raise ValueError(f"Unsupported EE reference fallback: {self.ee_reference_fallback!r}")
         if self.ee_delta_reference == "previous_command":
-            if not self.action_history_enabled:
+            if not command_memory_enabled(self):
                 raise ValueError("previous_command EE reference requires action_history_enabled=true")
             if self.z1_action_representation != "ee_state_delta" or not self.action_predict_ee_pose:
                 raise ValueError("previous_command EE reference requires ee_state_delta with EE output")
@@ -565,7 +586,7 @@ class PI05Config(PreTrainedConfig):
 
             if not set(DATASET_ACTION_NAMES[5:14]).issubset(action_history_schema(self)[0]):
                 raise ValueError("previous_command EE reference requires all 9 EE history features")
-        if self.action_history_enabled:
+        if command_memory_enabled(self):
             from .action_history import RESET_TARGET_NAMES, action_history_schema
 
             if self.action_history_ee_semantics is None:
@@ -735,6 +756,9 @@ class PI05Config(PreTrainedConfig):
         control_hz = self.control_frequency_hz
         action_dt = None if control_hz is None else 1.0 / control_hz
         image_history_interval = self.mem_vit_frame_interval_seconds if self.mem_vit_enabled else None
+        from .ee_reference_contract import command_memory_enabled, reference_only
+        command_enabled = command_memory_enabled(self)
+        ee_only = reference_only(self)
         continuous_state = self.state_action_encoding == "continuous"
         state_history_interval = self.state_history_frame_interval_seconds if continuous_state else None
         min_history_frames = (
@@ -896,6 +920,10 @@ class PI05Config(PreTrainedConfig):
                     else "body_twist_command_at_each_future_step"
                 ),
                 "ee_delta_reference": (
+                    # Preserve legacy metadata exactly; v1 is explicitly saved
+                    # below and never inferred from checkpoint dates.
+                    # Reference selection and live positions are separate from
+                    # each recording's installation used by training fallback.
                     ("inference_time_measured_height_invariant_ee_state"
                      if self.ee_delta_reference == "current_state"
                      else "last_visible_history_ee_command_or_measured_state")
@@ -919,6 +947,10 @@ class PI05Config(PreTrainedConfig):
                     if self.z1_action_representation == "ee_state_delta"
                     else None
                 ),
+                **({"ee_reference_fallback": self.ee_reference_fallback,
+                    "ee_live_position_frame": "physical_live_v1",
+                    "ee_training_fallback": "measured_state_in_supervision_installation"}
+                   if self.ee_reference_fallback == "supervision_mount_v1" else {}),
                 "predict": {
                     "arm_teleop_inactive": self.action_predict_arm_teleop_inactive,
                     "arm_reset": self.action_predict_arm_reset,
@@ -971,7 +1003,7 @@ class PI05Config(PreTrainedConfig):
                 "relative_exclude_joints": self.relative_exclude_joints,
             },
             "memory": {
-                "enabled": self.mem_vit_enabled or continuous_state or self.action_history_enabled,
+                "enabled": self.mem_vit_enabled or continuous_state or command_enabled,
                 "state_action_encoding": self.state_action_encoding,
                 "image": {
                     "enabled": self.mem_vit_enabled,
@@ -1024,6 +1056,17 @@ class PI05Config(PreTrainedConfig):
                 },
                 "state": {
                     "enabled": continuous_state,
+                    **(
+                        {"training_augmentation": {
+                            "random_interval": True,
+                            "random_visible_suffix": True,
+                            "interval_range_nominal_multipliers": [0.5, 2.0],
+                            "global_interval_std_nominal_multiplier": 0.25,
+                            "local_interval_std_nominal_multiplier": 0.125,
+                            "temporal_encoding": "actual_sampled_seconds",
+                        }}
+                        if self.state_history_augmentation else {}
+                    ),
                     "sampling_frequency_hz": (
                         None if state_history_interval is None else 1.0 / state_history_interval
                     ),
@@ -1036,21 +1079,33 @@ class PI05Config(PreTrainedConfig):
                     ),
                 },
                 "action_history": {
-                    "enabled": self.action_history_enabled,
+                    "enabled": command_enabled,
                     **({"feature_names": list(action_history_schema(self)[0]),
                         "projection_input_dim": self.max_action_history_dim,
                         "ee_semantics": self.action_history_ee_semantics}
-                       if self.action_history_enabled else {}),
-                    "shares_state_sampling_clock": True,
+                       if command_enabled else {}),
+                    "shares_state_sampling_clock": not ee_only,
                     "num_strictly_past_frames": (
-                        self.state_num_frames - 1 if self.action_history_enabled else 0
+                        (1 if ee_only else self.state_num_frames - 1) if command_enabled else 0
+                    ),
+                    **(
+                        {
+                            "input_mode": self.ee_reference_input_mode,
+                            "historical_commands_enabled": False,
+                            "random_mask": False,
+                            "selection": "previous_control_step_active_ee_or_current_state",
+                            "internal_lookup_num_frames": 1,
+                            "non_ee_features": "zero_after_normalization",
+                            "missing_command": "valid_measured_ee_reference",
+                        }
+                        if ee_only else {}
                     ),
                     "frame_interval_seconds": (
-                        state_history_interval if self.action_history_enabled else None
+                        (1.0 / self.control_frequency_hz if ee_only else state_history_interval) if command_enabled else None
                     ),
                     "source_representation": (
                         ("dataset_executed_command" if self.ee_supervision_source == "control_action"
-                         else "dataset_recorded_command") if self.action_history_enabled else None
+                         else "dataset_recorded_command") if command_enabled else None
                     ),
                     "includes_current_supervision": False,
                 },

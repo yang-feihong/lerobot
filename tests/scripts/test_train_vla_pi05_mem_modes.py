@@ -31,9 +31,17 @@ def test_mem_is_enabled_by_default():
     assert "--policy.mem_vit_checkpoint" in flags
 
 
+def test_initialization_statistics_are_explicit_without_model_resume():
+    result = dry_run('--initialization-stats-path=/run/pi05_transformed_action_stats.json')
+    assert result.returncode == 0, result.stderr
+    flags = dict(arg.split('=', 1) for arg in shlex.split(result.stdout) if arg.startswith('--'))
+    assert flags['--initialization_stats_path'] == '/run/pi05_transformed_action_stats.json'
+    assert flags.get('--resume', 'false') == 'false'
+
+
 @pytest.mark.parametrize("source", ["control_action", "recorded_action"])
 def test_ee_source_is_forwarded_without_requiring_a_custom_profile(source):
-    result = dry_run(f"--ee-supervision-source={source}", "--action-history-enabled=true")
+    result = dry_run(f"--ee-supervision-source={source}", "--action-history-enabled=true", "--ee-reference-input-mode=legacy_history")
     assert result.returncode == 0, result.stderr
     flags = dict(arg.split("=", 1) for arg in shlex.split(result.stdout) if arg.startswith("--"))
     assert flags["--policy.ee_supervision_source"] == source
@@ -71,24 +79,43 @@ def test_ee_source_change_requires_explicit_fork(tmp_path, fork, update_data, up
 
 def test_previous_command_reference_requires_history_and_is_forwarded():
     result = dry_run("--ee-delta-reference=previous_command", "--z1-action-representation=ee_state_delta",
-                     "--action-history-enabled=true")
+                     "--action-history-enabled=true", "--ee-reference-input-mode=legacy_history")
     assert result.returncode == 0, result.stderr
     flags = dict(arg.split("=", 1) for arg in shlex.split(result.stdout) if arg.startswith("--"))
     assert flags["--policy.ee_delta_reference"] == "previous_command"
     result = dry_run("--ee-delta-reference=previous_command", "--z1-action-representation=ee_state_delta",
-                     "--action-history-enabled=false")
+                     "--action-history-enabled=false", "--ee-reference-input-mode=legacy_history")
     assert result.returncode != 0
     assert "requires action history" in result.stderr
 
 
 def test_new_training_defaults_to_physical_tool_frame(tmp_path):
+    output = tmp_path / "not-created-by-dry-run"
     result = subprocess.run(
-        ["bash", str(SCRIPT), "--dry-run=true", f"--output-root={tmp_path}"],
+        ["bash", str(SCRIPT), "--dry-run=true", f"--output-root={output}"],
         capture_output=True, text=True, timeout=10,
     )
     assert result.returncode == 0, result.stderr
+    assert not output.exists()
     flags = dict(arg.split("=", 1) for arg in shlex.split(result.stdout) if arg.startswith("--"))
     assert flags["--policy.model_ee_frame"] == "physical"
+    assert flags["--policy.ee_reference_fallback"] == "supervision_mount_v1"
+
+
+def test_reference_fallback_is_fresh_only_and_resume_inherits(tmp_path):
+    result = dry_run("--ee-reference-fallback=physical_state_v0")
+    assert result.returncode == 0, result.stderr
+    flags = dict(arg.split("=", 1) for arg in shlex.split(result.stdout) if arg.startswith("--"))
+    assert flags["--policy.ee_reference_fallback"] == "physical_state_v0"
+    assert dry_run("--ee-reference-fallback=typo").returncode != 0
+    import json
+    pretrained = tmp_path / "run/checkpoints/000500/pretrained_model"
+    pretrained.mkdir(parents=True)
+    (pretrained / "train_config.json").write_text(json.dumps({"policy": {"ee_supervision_source": "recorded_action"}}))
+    result = dry_run(f"--resume-checkpoint={pretrained.parent}")
+    assert result.returncode == 0, result.stderr
+    flags = dict(arg.split("=", 1) for arg in shlex.split(result.stdout) if arg.startswith("--"))
+    assert "--policy.ee_reference_fallback" not in flags
 
 
 @pytest.mark.parametrize("frame", ["legacy", "physical"])

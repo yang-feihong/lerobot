@@ -44,7 +44,11 @@ discrete_action_training_mode="continuous_flow" # "continuous_flow" or "structur
 ee_target_dataset_semantics="joint_control_inactive_interpolated"
 ee_supervision_source="recorded_action" # New runs: stored action[5:14], shared by targets/history.
 ee_supervision_source_explicit=false
-ee_delta_reference="previous_command" # New runs: last valid model-visible command, not feedback.
+ee_delta_reference="previous_command" # Previous control-step active EE target; otherwise measured EE.
+ee_reference_fallback="supervision_mount_v1" # Fresh runs only; resume keeps the saved contract.
+ee_reference_fallback_explicit=false
+ee_reference_input_mode="ee_reference_only_v1"
+resume_ee_reference_only="false"
 ee_delta_supervision_mode="all" # "active_only" or "all"
 gripper_target_representation="continuous_position"
 action_loss_schema="group_balanced_v2"
@@ -147,6 +151,8 @@ semantic_view_kind_weights="{}"
 semantic_phases="[]"
 semantic_phase_weights="{}"
 semantic_source_weights="{}"
+semantic_task_namespaces="[]"
+semantic_task_source_groups="{}"
 semantic_domain_weights="null"
 semantic_instruction_domain_weights="{}"
 # A mixture manifest describes source membership in a losslessly merged dataset:
@@ -177,6 +183,7 @@ output_root="$vla_storage_root/models/trained/pi05"
 # numeric checkpoint directory or its `last` symlink. The checkpoint's saved
 # optimizer, scheduler, RNG, data-order and W&B run state are restored.
 resume_checkpoint=""
+initialization_stats_path=""
 resume_with_updated_dataset="false"
 resume_with_updated_training_objective="false"
 # Set a basename to fork the saved model/optimizer/scheduler state into a new
@@ -225,8 +232,10 @@ state_action_encoding="continuous"
 # With 50 Hz data, 13 samples at 0.04 s intervals cover 0.48 s.
 state_num_frames="13"
 state_history_frame_interval_seconds="0.04"
+state_history_augmentation="true"
+state_history_augmentation_explicit="false"
 # Uses the state-history clock and excludes the current action.
-action_history_enabled="true"
+action_history_enabled="false"
 action_history_feature_names="null"
 action_history_ee_semantics="null"
 max_action_history_dim="32"
@@ -274,6 +283,8 @@ semantic_state_instruction_matrix_explicit="false"
 semantic_phases_explicit="false"
 semantic_phase_weights_explicit="false"
 semantic_source_weights_explicit="false"
+semantic_task_namespaces_explicit="false"
+semantic_task_source_groups_explicit="false"
 semantic_domain_weights_explicit="false"
 semantic_instruction_domain_weights_explicit="false"
 for argument in "$@"; do
@@ -349,6 +360,7 @@ while (( $# > 0 )); do
     --reset-preset-sidecar=*) reset_preset_sidecar="${1#*=}" ;;
     --reset-preset-unknown-target-policy=*) reset_preset_unknown_target_policy="${1#*=}" ;;
     --state-action-encoding=*) state_action_encoding="${1#*=}" ;;
+    --state-history-augmentation=*) state_history_augmentation="${1#*=}"; state_history_augmentation_explicit="true" ;;
     --action-history-enabled=*) action_history_enabled="${1#*=}" ;;
     --action-history-feature-names=*) action_history_feature_names="${1#*=}" ;;
     --action-history-ee-semantics=*) action_history_ee_semantics="${1#*=}" ;;
@@ -357,6 +369,9 @@ while (( $# > 0 )); do
     --image-frame-mask-probability=*) image_frame_mask_probability="${1#*=}" ;;
     --ee-supervision-source=*) ee_supervision_source="${1#*=}"; ee_supervision_source_explicit=true ;;
     --ee-delta-reference=*) ee_delta_reference="${1#*=}" ;;
+    --ee-reference-fallback=*) ee_reference_fallback="${1#*=}"; ee_reference_fallback_explicit=true ;;
+    --ee-reference-input-mode=*) ee_reference_input_mode="${1#*=}" ;;
+    --resume-ee-reference-only=*) resume_ee_reference_only="${1#*=}" ;;
     --training-rtc=*) training_rtc="${1#*=}"; training_rtc_explicit="true" ;;
     --training-rtc-simulated-delay=*) training_rtc_simulated_delay="${1#*=}"; training_rtc_simulated_delay_explicit="true" ;;
     --training-rtc-delay-distribution=*) training_rtc_delay_distribution="${1#*=}"; training_rtc_delay_distribution_explicit="true" ;;
@@ -407,6 +422,8 @@ while (( $# > 0 )); do
     --semantic-phases=*) semantic_phases="${1#*=}"; semantic_phases_explicit="true" ;;
     --semantic-phase-weights=*) semantic_phase_weights="${1#*=}"; semantic_phase_weights_explicit="true" ;;
     --semantic-source-weights=*) semantic_source_weights="${1#*=}"; semantic_source_weights_explicit="true" ;;
+    --semantic-task-namespaces=*) semantic_task_namespaces="${1#*=}"; semantic_task_namespaces_explicit="true" ;;
+    --semantic-task-source-groups=*) semantic_task_source_groups="${1#*=}"; semantic_task_source_groups_explicit="true" ;;
     --semantic-domain-weights=*) semantic_domain_weights="${1#*=}"; semantic_domain_weights_explicit="true" ;;
     --semantic-instruction-domain-weights=*) semantic_instruction_domain_weights="${1#*=}"; semantic_instruction_domain_weights_explicit="true" ;;
     --finetune-mode=*) finetune_mode="${1#*=}" ;;
@@ -445,6 +462,7 @@ while (( $# > 0 )); do
     --wandb-enable=*) wandb_enable="${1#*=}" ;;
     --wandb-mode=*) wandb_mode="${1#*=}" ;;
     --resume-checkpoint=*) resume_checkpoint="${1#*=}" ;;
+    --initialization-stats-path=*) initialization_stats_path="${1#*=}" ;;
     --resume-with-updated-dataset=*) resume_with_updated_dataset="${1#*=}" ;;
     --resume-with-updated-training-objective=*) resume_with_updated_training_objective="${1#*=}" ;;
     --resume-new-run-name=*) resume_new_run_name="${1#*=}" ;;
@@ -473,11 +491,14 @@ if [[ -n "$semantic_views_path" && ! -f "$semantic_views_path" ]]; then
   echo "Semantic-view sidecar not found: $semantic_views_path" >&2
   exit 2
 fi
-PYTHONPATH="${repo_root}/src${PYTHONPATH:+:${PYTHONPATH}}" python3 - "$semantic_view_kind_weights" "$semantic_state_instruction_matrix" "$semantic_phases" "$semantic_phase_weights" "$semantic_source_weights" "$semantic_domain_weights" "$semantic_instruction_domain_weights" <<'PY'
+PYTHONPATH="${repo_root}/src${PYTHONPATH:+:${PYTHONPATH}}" python3 - "$semantic_view_kind_weights" "$semantic_state_instruction_matrix" "$semantic_phases" "$semantic_phase_weights" "$semantic_source_weights" "$semantic_domain_weights" "$semantic_instruction_domain_weights" "$semantic_task_namespaces" "$semantic_task_source_groups" <<'PY'
 import json
 import sys
 import math
 from lerobot.data_domains import validate_domain_weights, validate_instruction_domain_weights
+from lerobot.semantic_tasks import validate_task_matrix
+
+validate_task_matrix(json.loads(sys.argv[8]), json.loads(sys.argv[2]), json.loads(sys.argv[9]))
 
 domains = json.loads(sys.argv[6])
 validate_domain_weights(domains)
@@ -601,7 +622,19 @@ if [[ "$ee_delta_reference" != "current_state" && "$ee_delta_reference" != "prev
   echo "EE delta reference must be current_state or previous_command." >&2
   exit 2
 fi
-if [[ "$ee_delta_reference" == "previous_command" && ( "$action_history_enabled" != "true" || "$z1_action_representation" != "ee_state_delta" ) ]]; then
+if [[ "$ee_reference_fallback" != "physical_state_v0" && "$ee_reference_fallback" != "supervision_mount_v1" ]]; then
+  echo "Invalid --ee-reference-fallback: $ee_reference_fallback" >&2
+  exit 2
+fi
+if [[ "$ee_reference_input_mode" != legacy_history && "$ee_reference_input_mode" != ee_reference_only_v1 ]]; then
+  echo "Unknown --ee-reference-input-mode" >&2
+  exit 2
+fi
+if [[ -z "$resume_checkpoint" && "$ee_reference_input_mode" == ee_reference_only_v1 && ( "$action_history_enabled" != false || "$ee_delta_reference" != previous_command || "$z1_action_representation" != ee_state_delta ) ]]; then
+  echo "EE-only inputs require history=false, previous_command and ee_state_delta" >&2
+  exit 2
+fi
+if [[ "$ee_delta_reference" == "previous_command" && ( ( "$action_history_enabled" != "true" && "$ee_reference_input_mode" != "ee_reference_only_v1" ) || "$z1_action_representation" != "ee_state_delta" ) ]]; then
   echo "previous_command EE reference requires action history and ee_state_delta." >&2
   exit 2
 fi
@@ -706,7 +739,24 @@ if [[ -n "$mem_vit_artifact_id" || -n "$mem_vit_sha256" ]]; then
     )
   fi
 fi
+if [[ "$resume_ee_reference_only" != true && "$resume_ee_reference_only" != false ]]; then
+  echo "--resume-ee-reference-only must be true or false" >&2
+  exit 2
+fi
+if [[ "$resume_ee_reference_only" == true && -z "$resume_checkpoint" ]]; then
+  echo "EE-reference migration requires --resume-checkpoint" >&2
+  exit 2
+fi
 if [[ -n "$resume_checkpoint" ]]; then
+  if [[ "$resume_ee_reference_only" == true ]]; then
+    if [[ -z "$resume_new_run_name" ]]; then
+      echo "EE-reference migration requires --resume-new-run-name; original checkpoints are immutable." >&2
+      exit 2
+    fi
+  elif [[ "$resume_ee_reference_only" != false ]]; then
+    echo "--resume-ee-reference-only must be true or false" >&2
+    exit 2
+  fi
   resume_checkpoint="$(readlink -f "$resume_checkpoint")"
   resume_config="$resume_checkpoint/pretrained_model/train_config.json"
   if [[ ! -f "$resume_config" ]]; then
@@ -721,6 +771,9 @@ if [[ -n "$resume_checkpoint" ]]; then
 import sys
 
 from lerobot.policies.base_artifacts import resolve_checkpoint_bases
+from lerobot.policies.pi05.ee_reference_contract import command_memory_enabled
+from lerobot.utils.command_reference import configure_command_reference
+from lerobot.scripts.pi05_sampling import prepare_flow_noise
 
 resolve_checkpoint_bases(sys.argv[1])
 PY_ARTIFACT_PREFLIGHT
@@ -803,6 +856,9 @@ PY
 fi
 
 policy_io_args=()
+if [[ "$resume_ee_reference_only" == true ]]; then
+  policy_io_args+=(--resume_ee_reference_only=true)
+fi
 if [[ -z "$model_ee_frame" && -z "$resume_checkpoint" ]]; then
   model_ee_frame="physical"
 fi
@@ -837,6 +893,7 @@ if [[ -z "$resume_checkpoint" ]]; then
     --policy.ee_target_dataset_semantics="$ee_target_dataset_semantics"
     --policy.ee_supervision_source="$ee_supervision_source"
     --policy.ee_delta_reference="$ee_delta_reference"
+    --policy.ee_reference_fallback="$ee_reference_fallback"
     --policy.ee_delta_supervision_mode="$ee_delta_supervision_mode"
     --policy.gripper_target_representation="$gripper_target_representation"
     --policy.action_loss_schema="$action_loss_schema"
@@ -895,6 +952,18 @@ PY
   [[ "$predict_task_blocked_explicit" == "false" ]] || policy_io_args+=(--policy.action_predict_task_blocked="$predict_task_blocked")
 fi
 if [[ -n "$resume_checkpoint" ]]; then
+  if [[ "$ee_reference_fallback_explicit" == true ]]; then
+    python3 - "$resume_config" "$ee_reference_fallback" "$resume_new_run_name" "$resume_with_updated_dataset" "$resume_with_updated_training_objective" <<'PY_EE_FALLBACK'
+import json, sys
+saved = json.load(open(sys.argv[1]))['policy'].get('ee_reference_fallback', 'physical_state_v0')
+if saved != sys.argv[2] and not (
+    saved == 'physical_state_v0' and sys.argv[2] == 'supervision_mount_v1'
+    and sys.argv[3] and sys.argv[4:] == ['true', 'true']
+):
+    raise SystemExit('Changing EE reference fallback requires a new fork run, explicit dataset/objective updates, and v0-to-v1 upgrade')
+PY_EE_FALLBACK
+    policy_io_args+=(--policy.ee_reference_fallback="$ee_reference_fallback")
+  fi
   if [[ "$ee_supervision_source_explicit" == true ]]; then
     python3 - "$resume_config" "$ee_supervision_source" "$resume_new_run_name" "$resume_with_updated_dataset" "$resume_with_updated_training_objective" <<'PY_EE_SOURCE'
 import json, sys
@@ -936,12 +1005,21 @@ if [[ "$enable_mem" == "true" && -z "$resume_checkpoint" ]]; then
 fi
 
 policy_history_args=()
+if [[ "$state_history_augmentation" != "true" && "$state_history_augmentation" != "false" ]]; then
+  echo "--state-history-augmentation must be true or false." >&2
+  exit 2
+fi
+if [[ -n "$resume_checkpoint" && "$state_history_augmentation_explicit" == "true" ]]; then
+  policy_history_args+=(--policy.state_history_augmentation="$state_history_augmentation")
+fi
 if [[ -z "$resume_checkpoint" ]]; then
   policy_history_args+=(
     --policy.state_action_encoding="$state_action_encoding"
     --policy.state_num_frames="$state_num_frames"
     --policy.state_history_frame_interval_seconds="$state_history_frame_interval_seconds"
+    --policy.state_history_augmentation="$state_history_augmentation"
     --policy.action_history_enabled="$action_history_enabled"
+    --policy.ee_reference_input_mode="$ee_reference_input_mode"
     --policy.action_history_feature_names="$action_history_feature_names"
     --policy.action_history_ee_semantics="$action_history_ee_semantics"
     --policy.max_action_history_dim="$max_action_history_dim"
@@ -974,6 +1052,8 @@ if [[ -z "$resume_checkpoint" ]]; then
       --dataset.semantic_phases="$semantic_phases"
       --dataset.semantic_phase_weights="$semantic_phase_weights"
       --dataset.semantic_source_weights="$semantic_source_weights"
+      --dataset.semantic_task_namespaces="$semantic_task_namespaces"
+      --dataset.semantic_task_source_groups="$semantic_task_source_groups"
       --dataset.semantic_domain_weights="$semantic_domain_weights"
       --dataset.semantic_instruction_domain_weights="$semantic_instruction_domain_weights"
     )
@@ -1003,6 +1083,8 @@ else
   [[ "$semantic_phases_explicit" == "false" ]] || dataset_args+=(--dataset.semantic_phases="$semantic_phases")
   [[ "$semantic_phase_weights_explicit" == "false" ]] || dataset_args+=(--dataset.semantic_phase_weights="$semantic_phase_weights")
   [[ "$semantic_source_weights_explicit" == "false" ]] || dataset_args+=(--dataset.semantic_source_weights="$semantic_source_weights")
+  [[ "$semantic_task_namespaces_explicit" == "false" ]] || dataset_args+=(--dataset.semantic_task_namespaces="$semantic_task_namespaces")
+  [[ "$semantic_task_source_groups_explicit" == "false" ]] || dataset_args+=(--dataset.semantic_task_source_groups="$semantic_task_source_groups")
   [[ "$semantic_domain_weights_explicit" == "false" ]] || dataset_args+=(--dataset.semantic_domain_weights="$semantic_domain_weights")
   [[ "$semantic_instruction_domain_weights_explicit" == "false" ]] || dataset_args+=(--dataset.semantic_instruction_domain_weights="$semantic_instruction_domain_weights")
 fi
@@ -1089,8 +1171,6 @@ if [[ -z "$resume_checkpoint" ]]; then
   )
 fi
 
-mkdir -p "$log_dir" "$output_root"
-
 if [[ -z "$gpu_ids" ]]; then
   echo "gpu_ids must not be empty." >&2
   exit 1
@@ -1136,6 +1216,9 @@ if [[ -n "$runtime_bin" ]]; then
 fi
 
 initialization_args=()
+if [[ -z "$resume_checkpoint" && -n "$initialization_stats_path" ]]; then
+  initialization_args+=(--initialization_stats_path="$initialization_stats_path")
+fi
 [[ -z "$model_init_checkpoint" ]] || initialization_args+=(--model_init_checkpoint="$model_init_checkpoint" --wandb.resume_training_run=false)
 [[ -z "$reset_preset_sidecar" ]] || initialization_args+=(--reset_preset_sidecar="$reset_preset_sidecar")
 [[ -z "$reset_preset_unknown_target_policy" ]] || initialization_args+=(--reset_preset_unknown_target_policy="$reset_preset_unknown_target_policy")
@@ -1197,6 +1280,8 @@ elif [[ "$dry_run" != "false" ]]; then
   echo "--dry-run must be true or false, got $dry_run" >&2
   exit 2
 fi
+
+mkdir -p "$log_dir" "$output_root"
 
 if [[ ! "${TRAIN_CUDA_MAX_NO_PROGRESS_RESTARTS:-3}" =~ ^(0|[1-9][0-9]*)$ || ! "${TRAIN_CUDA_RETRY_DELAY_SECONDS:-60}" =~ ^(0|[1-9][0-9]*)$ ]] || (( ${TRAIN_CUDA_RETRY_DELAY_SECONDS:-60} > 86400 )); then
   echo "CUDA recovery settings require a nonnegative no-progress restart count and an integer delay in [0,86400]." >&2
@@ -1291,6 +1376,7 @@ if [[ -z "$resume_checkpoint" ]]; then
   echo "Image source:     $image_source (sim probability=$mixed_sim_probability)"
   echo "Semantic views:   ${semantic_views_path:-none} (random=$random_semantic_view)"
   echo "Semantic matrix:  $semantic_state_instruction_matrix"
+  echo "Semantic tasks:   $semantic_task_namespaces"
   if [[ -n "$semantic_view_kind_weights" && "$semantic_view_kind_weights" != "{}" ]]; then
     echo "Legacy semantic filter: $semantic_view_kind_weights"
   fi
@@ -1354,6 +1440,7 @@ if [[ "${LEROBOT_TRAIN_FOREGROUND:-false}" == "true" ]]; then
       --resume-arg="--wandb-enable=$wandb_enable" --resume-arg="--wandb-project=$wandb_project"
     )
     [[ -z "$wandb_mode" ]] || recovery_args+=(--resume-arg="--wandb-mode=$wandb_mode")
+    [[ "$state_history_augmentation_explicit" != "true" ]] || recovery_args+=(--resume-arg="--state-history-augmentation=$state_history_augmentation")
     [[ "$steps_explicit" != "true" ]] || recovery_args+=(--resume-arg="--steps=$steps")
     exec "$recovery_python" "$repo_root/training_plan/cuda_recovery.py" "${recovery_args[@]}"
   fi

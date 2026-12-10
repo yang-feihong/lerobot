@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from lerobot.scripts.pi05_result_pipeline import ResultSlots
 
 from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature
 from lerobot.policies.pi05.b2_action_transform import (
@@ -208,6 +209,7 @@ def test_active_only_history_requires_and_transports_feature_validity_mask(monke
     engine.state_num_frames = 3
     engine.source_state_names = ("state",)
     engine.action_history_enabled = True
+    engine.command_num_frames = 1
     engine.action_history_indices = tuple(range(13))
     engine.policy = SimpleNamespace(config=SimpleNamespace(action_history_ee_semantics=semantics))
     engine.mem_image_num_frames = 1
@@ -216,13 +218,13 @@ def test_active_only_history_requires_and_transports_feature_validity_mask(monke
     engine.input_spec = lambda: {"schema_id": "test"}
     packet = SimpleNamespace(input_schema="test", decoded_images=None, base_jpeg=np.empty(0, dtype=np.uint8),
         wrist_jpeg=np.empty(0, dtype=np.uint8), prepared_state=np.zeros((3, 1)),
-        prepared_state_is_pad=np.zeros(3, dtype=np.bool_), prepared_action_history=np.ones((2, 13)),
-        prepared_action_history_is_pad=np.zeros(2, dtype=np.bool_),
+        prepared_state_is_pad=np.zeros(3, dtype=np.bool_), prepared_action_history=np.ones((1, 13)),
+        prepared_action_history_is_pad=np.zeros(1, dtype=np.bool_),
         prepared_action_history_feature_is_pad=None, sim_step=4, task="test", model_image_history=b"")
     with pytest.raises(ValueError, match="EE validity mask"):
         engine.validate_input(packet)
-    packet.prepared_action_history_feature_is_pad = np.zeros((2, 13), dtype=np.bool_)
-    packet.prepared_action_history_feature_is_pad[1, 3:12] = True
+    packet.prepared_action_history_feature_is_pad = np.zeros((1, 13), dtype=np.bool_)
+    packet.prepared_action_history_feature_is_pad[0, 3:12] = True
     batch = engine._make_batch(packet)
     assert torch.equal(batch["observation.action_history_feature_is_pad"],
                        torch.from_numpy(packet.prepared_action_history_feature_is_pad)[None])
@@ -271,6 +273,9 @@ def test_real_robot_jpeg_roles_reach_metadata_model_slots(wrist_first):
 def test_start_runs_compile_warmup_on_the_inference_worker() -> None:
     from lerobot.scripts.pi05_ready_input import LatestReadyInput
     policy = AsyncRTCPolicy.__new__(AsyncRTCPolicy)
+    policy.model_admission = None
+    policy._generated_reference = None
+    policy._model_revision = 0
     policy._stop = Event()
     policy._worker_cleanup = None
     policy._warmup_requested = Event()
@@ -281,8 +286,11 @@ def test_start_runs_compile_warmup_on_the_inference_worker() -> None:
     policy._mailbox_version = 0
     policy._last_inferred_version = 0
     policy._model_lock = Lock()
+    policy._postprocess_lock = Lock()
     policy._input_pipeline = LatestReadyInput(lambda p: p)
+    policy._result_pipeline = ResultSlots(lambda x:x,lambda x:None)
     warmup_thread_ids: list[int] = []
+    policy.recorder=SimpleNamespace(start=lambda:None)
 
     def warmup() -> None:
         warmup_thread_ids.append(get_ident())
@@ -295,6 +303,7 @@ def test_start_runs_compile_warmup_on_the_inference_worker() -> None:
     policy.start()
     policy._worker.join(timeout=1.0)
     policy._input_pipeline.close()
+    policy._result_pipeline.close()
 
     assert warmup_thread_ids
     assert warmup_thread_ids == [policy._worker.ident]
@@ -304,6 +313,9 @@ def test_start_runs_compile_warmup_on_the_inference_worker() -> None:
 def test_inference_worker_immediately_consumes_an_observation_waiting_in_the_mailbox() -> None:
     from lerobot.scripts.pi05_ready_input import LatestReadyInput
     policy = AsyncRTCPolicy.__new__(AsyncRTCPolicy)
+    policy.model_admission = None
+    policy._generated_reference = None
+    policy._model_revision = 0
     policy._stop = Event()
     policy._worker_cleanup = None
     policy._warmup_requested = Event()
@@ -320,16 +332,17 @@ def test_inference_worker_immediately_consumes_an_observation_waiting_in_the_mai
     policy._last_error = None
     policy._last_error_traceback = None
     policy._model_lock = Lock()
+    policy._postprocess_lock = Lock()
     policy._control_epoch = 0
     policy._input_pipeline = LatestReadyInput(lambda p: p)
     policy._input_pipeline.start()
-    policy.recorder = SimpleNamespace(action=lambda _: None)
+    policy.recorder = SimpleNamespace(action=lambda _: None,check=lambda:None)
     first_started = Event()
     release_first = Event()
     second_started = Event()
     starts: list[float] = []
 
-    def infer(packet: SimpleNamespace, prepared) -> SimpleNamespace:
+    def infer(packet: SimpleNamespace, prepared) -> dict:
         starts.append(time.monotonic())
         if packet.sim_step == 1:
             first_started.set()
@@ -337,16 +350,19 @@ def test_inference_worker_immediately_consumes_an_observation_waiting_in_the_mai
         else:
             second_started.set()
             policy._stop.set()
-        return SimpleNamespace(
+        return dict(record=SimpleNamespace(
+            admission=None,
             control_epoch=0,
             sequence=packet.sim_step,
             source_step=packet.sim_step,
             inference_seconds=0.0,
             inference_delay_steps=0,request_id=0,
             processed=torch.zeros(1, 1),
-        )
+        ))
 
-    policy._infer_unlocked = infer
+    policy._predict_unlocked = infer
+    policy._result_pipeline = ResultSlots(lambda x:x['record'],policy._publish_finished)
+    policy._result_pipeline.start()
     worker = Thread(target=policy._run)
     worker.start()
 
@@ -359,6 +375,7 @@ def test_inference_worker_immediately_consumes_an_observation_waiting_in_the_mai
     assert second_started.wait(timeout=1.0)
     worker.join(timeout=1.0)
     policy._input_pipeline.close()
+    policy._result_pipeline.close()
     assert not worker.is_alive()
     assert starts[1] - released_at < 0.1
 
@@ -594,6 +611,7 @@ def test_action_packet_contains_replayable_model_and_execution_outputs(tmp_path)
         rtc_mode="training",
         rtc_conditioning_delay_steps=2,
         model_image_history=b"recorded-image-history",
+        native_rpc_metrics=dict(api_started_ns=110,api_finished_ns=190),
     )
 
     with np.load(BytesIO(encode_action_packet(record)), allow_pickle=False) as packet:
@@ -609,6 +627,8 @@ def test_action_packet_contains_replayable_model_and_execution_outputs(tmp_path)
     RolloutRecorder(str(tmp_path)).action(record)
     with np.load(tmp_path / "vla/actions/000003.npz", allow_pickle=False) as saved:
         assert saved["model_image_history"].tobytes() == record.model_image_history
+    event = json.loads((tmp_path/'vla/events.jsonl').read_text().splitlines()[-1])
+    assert event['native_rpc_metrics'] == record.native_rpc_metrics
 
 
 @pytest.mark.parametrize(
@@ -650,6 +670,9 @@ def test_sync_scheduling_disables_training_rtc_conditioning() -> None:
 @pytest.mark.parametrize("rtc_mode", ["inference", "training"])
 def test_server_preserves_prefix_padding_only_for_inference_rtc(rtc_mode: str) -> None:
     policy = AsyncRTCPolicy.__new__(AsyncRTCPolicy)
+    policy.model_admission = None
+    policy._generated_reference = None
+    policy._model_revision = 0
     policy.chunk_scheduling_mode = "RTC"
     policy.rtc_config = RTCConfig(mode=rtc_mode, execution_horizon=4)
     policy._records_lock = Lock()
@@ -659,6 +682,7 @@ def test_server_preserves_prefix_padding_only_for_inference_rtc(rtc_mode: str) -
     original = torch.arange(12, dtype=torch.float32).reshape(4, 3)
     policy._latest_record = SimpleNamespace(sequence=7, source_step=8, control_epoch=0, original=original)
     policy._records={7:policy._latest_record}
+    policy._generated_reference = policy._latest_record
     policy.recorder = SimpleNamespace(event=lambda *_args, **_kwargs: None)
 
     prefix = policy._previous_prefix(SimpleNamespace(active_sequence=3, active_index=99, sim_step=10, control_epoch=0,
@@ -674,6 +698,9 @@ def test_server_preserves_prefix_padding_only_for_inference_rtc(rtc_mode: str) -
 @pytest.mark.parametrize("rtc_mode", ["inference", "training"])
 def test_server_reanchors_prefix_before_rtc_conditioning(rtc_mode: str) -> None:
     policy = AsyncRTCPolicy.__new__(AsyncRTCPolicy)
+    policy.model_admission = None
+    policy._generated_reference = None
+    policy._model_revision = 0
     policy.chunk_scheduling_mode = "RTC"
     policy.rtc_config = RTCConfig(mode=rtc_mode, execution_horizon=2)
     policy._records_lock = Lock()
@@ -691,6 +718,7 @@ def test_server_reanchors_prefix_before_rtc_conditioning(rtc_mode: str) -> None:
     )
     policy._records = {7: record}
     policy._latest_record = record
+    policy._generated_reference = record
     calls = []
 
     def reanchor(prefix, previous, packet):
@@ -698,7 +726,7 @@ def test_server_reanchors_prefix_before_rtc_conditioning(rtc_mode: str) -> None:
         return prefix + 1
 
     policy._reanchor_rtc_prefix = reanchor
-    policy._rtc_reanchor_status = lambda: (True, False, (), "")
+    policy._rtc_reanchor_status = (True, False, (), "")
     policy._b2_global_pose = lambda _packet: np.ones(3)
     policy.recorder = SimpleNamespace(event=lambda *_args, **_kwargs: None)
     packet = SimpleNamespace(active_sequence=3, active_index=99, sim_step=10, control_epoch=0, actual_ee_state=np.ones(9),
@@ -716,11 +744,14 @@ def test_server_reanchors_prefix_before_rtc_conditioning(rtc_mode: str) -> None:
 @pytest.mark.parametrize("delay", [0, 4])
 def test_server_training_rtc_passes_supported_delay_and_real_prefix(delay: int) -> None:
     policy = AsyncRTCPolicy.__new__(AsyncRTCPolicy)
+    policy.model_admission = None
+    policy._generated_reference = None
+    policy._model_revision = 0
     policy.chunk_scheduling_mode = "RTC"
     policy.rtc_config = RTCConfig(mode="training")
     policy.training_rtc_max_delay = 4
     prefix = torch.randn(4, 3)
-    policy._previous_prefix = lambda _packet: prefix
+    policy._previous_prefix = lambda _packet, _prepared=None: prefix
 
     conditioning = policy._rtc_conditioning(SimpleNamespace(), delay)
 
@@ -734,10 +765,13 @@ def test_server_training_rtc_passes_supported_delay_and_real_prefix(delay: int) 
 )
 def test_server_training_rtc_rejects_unsupported_delay(delay, prefix_length, error) -> None:
     policy = AsyncRTCPolicy.__new__(AsyncRTCPolicy)
+    policy.model_admission = None
+    policy._generated_reference = None
+    policy._model_revision = 0
     policy.chunk_scheduling_mode = "RTC"
     policy.rtc_config = RTCConfig(mode="training")
     policy.training_rtc_max_delay = 4
-    policy._previous_prefix = lambda _packet: torch.zeros(prefix_length, 3)
+    policy._previous_prefix = lambda _packet, _prepared=None: torch.zeros(prefix_length, 3)
 
     with pytest.raises(ValueError, match=error):
         policy._rtc_conditioning(SimpleNamespace(), delay)
@@ -745,10 +779,13 @@ def test_server_training_rtc_rejects_unsupported_delay(delay, prefix_length, err
 
 def test_server_training_rtc_cold_start_does_not_freeze_an_unavailable_prefix() -> None:
     policy = AsyncRTCPolicy.__new__(AsyncRTCPolicy)
+    policy.model_admission = None
+    policy._generated_reference = None
+    policy._model_revision = 0
     policy.chunk_scheduling_mode = "RTC"
     policy.rtc_config = RTCConfig(mode="training")
     policy.training_rtc_max_delay = 4
-    policy._previous_prefix = lambda _packet: None
+    policy._previous_prefix = lambda _packet, _prepared=None: None
 
     with pytest.raises(ValueError,match='requires an available reference'):
         policy._rtc_conditioning(SimpleNamespace(),70)
@@ -780,6 +817,9 @@ def test_b2_rtc_pose_delta_prefix_is_reexpressed_in_new_inference_frame() -> Non
 def test_z1_state_delta_rtc_prefix_is_reexpressed_from_selected_reference(reference, wait_tail) -> None:
     model_names = (*B2_EXECUTION_VELOCITY_NAMES, *EE_DELTA_ROTVEC_NAMES, *EE_DELTA_ACTION_NAMES[6:9])
     policy = AsyncRTCPolicy.__new__(AsyncRTCPolicy)
+    policy.model_admission = None
+    policy._generated_reference = None
+    policy._model_revision = 0
     policy._action_unnormalizer = lambda transition: transition
     policy._action_normalizer = lambda transition: transition
     policy.b2_action_representation = "velocity"
@@ -811,6 +851,9 @@ def test_z1_state_delta_rtc_prefix_is_reexpressed_from_selected_reference(refere
 @pytest.mark.parametrize("padding,feature_padding", [(False, False), (True, False), (False, True)])
 def test_command_anchor_falls_back_when_last_input_slot_is_unavailable(padding, feature_padding):
     policy = AsyncRTCPolicy.__new__(AsyncRTCPolicy)
+    policy.model_admission = None
+    policy._generated_reference = None
+    policy._model_revision = 0
     policy.z1_action_representation = "ee_state_delta"
     policy.ee_delta_reference = "previous_command"
     policy.ee_history_anchor_indices = tuple(range(9))
@@ -829,6 +872,9 @@ def test_command_anchor_falls_back_when_last_input_slot_is_unavailable(padding, 
 @pytest.mark.parametrize("mask", ["feature", "row", "row_without_feature_mask"])
 def test_command_anchor_uses_visible_command_before_sync_wait(wait_slots, mask):
     policy = AsyncRTCPolicy.__new__(AsyncRTCPolicy)
+    policy.model_admission = None
+    policy._generated_reference = None
+    policy._model_revision = 0
     policy.z1_action_representation = "ee_state_delta"
     policy.ee_delta_reference = "previous_command"
     policy.ee_history_anchor_indices = tuple(range(9))
@@ -867,6 +913,9 @@ def test_rtc_reanchor_skips_coupled_b2_group_with_degenerate_quantile_scale() ->
         "stats": stats,
     }
     policy = AsyncRTCPolicy.__new__(AsyncRTCPolicy)
+    policy.model_admission = None
+    policy._generated_reference = None
+    policy._model_revision = 0
     policy._action_unnormalizer = UnnormalizerProcessorStep(**processor_kwargs)
     policy._action_normalizer = NormalizerProcessorStep(**processor_kwargs)
     policy.b2_action_representation = "pose_delta"
@@ -936,6 +985,9 @@ def test_rtc_normalizer_preserves_saved_contract(mode, keys, fallback) -> None:
 def test_rtc_sparse_b2_prefix_uses_min_max_for_reanchoring() -> None:
     names = ("b2_delta_x", "b2_delta_y", "b2_delta_yaw")
     policy = AsyncRTCPolicy.__new__(AsyncRTCPolicy)
+    policy.model_admission = None
+    policy._generated_reference = None
+    policy._model_revision = 0
     policy.model_action_names = names
     policy.b2_action_representation = "pose_delta"
     policy.z1_action_representation = "ee_delta"
@@ -988,15 +1040,21 @@ def test_metadata_v4_is_rejected_even_when_representations_are_named() -> None:
 
 @pytest.mark.parametrize("b2_representation", ["velocity", "pose_delta"])
 @pytest.mark.parametrize("z1_representation", ["ee_delta", "ee_state_delta"])
+@pytest.mark.parametrize("history_enabled", [False, True])
 def test_server_loads_current_contract_for_all_representation_pairs(
-    tmp_path, b2_representation: str, z1_representation: str
+    tmp_path, monkeypatch, b2_representation: str, z1_representation: str, history_enabled: bool
 ) -> None:
+    # These synthetic configs exercise schema versions, not legacy admission.
+    # Saved, unmodified 1106/1108 identities are tested separately.
+    monkeypatch.setattr('lerobot.policies.pi05.ee_reference_contract.assert_checkpoint_inference_supported', lambda path: None)
     state_names = ["arm_q_1", *HEIGHT_INVARIANT_EE_STATE_NAMES]
     config = PI05Config(
         b2_action_representation=b2_representation,
         z1_action_representation=z1_representation,
         ee_delta_rotation_representation="rotvec",
         control_frequency_hz=50.0,
+        state_action_encoding="continuous",
+        action_history_enabled=history_enabled,
         action_dt_seconds=0.02,
         input_features={
             "observation.state": PolicyFeature(FeatureType.STATE, (len(state_names),)),
@@ -1029,6 +1087,13 @@ def test_server_loads_current_contract_for_all_representation_pairs(
 
     metadata_path = tmp_path / "pi05_deployment_metadata.json"
     legacy_metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    # Old metadata is migrated to the same single-reference behavior, never a
+    # selectable multi-command network input path.
+    history = legacy_metadata["memory"]["action_history"]
+    history["shares_state_sampling_clock"] = True
+    history["num_strictly_past_frames"] = config.state_num_frames - 1 if history_enabled else 0
+    for key in ("input_mode", "random_mask", "selection", "internal_lookup_num_frames"):
+        history.pop(key, None)
     legacy_metadata["action"].pop("arm_mode_encoding")
     legacy_metadata["action"].pop("reset_preset_selector")
     metadata_path.write_text(json.dumps(legacy_metadata), encoding="utf-8")
@@ -1175,7 +1240,15 @@ def test_infer_records_model_action_names_and_source_step_anchor(
 ) -> None:
     model_names = (*B2_EXECUTION_VELOCITY_NAMES, *EE_DELTA_ACTION_NAMES, "gripper_target")
     policy = AsyncRTCPolicy.__new__(AsyncRTCPolicy)
+    policy._stop = Event()
+    policy._mailbox_condition = Condition()
+    policy._control_epoch = 3
+    policy._input_pipeline = SimpleNamespace(request_refresh=lambda: None)
+    policy.model_admission = None
+    policy._generated_reference = None
+    policy._model_revision = 0
     policy._model_lock = Lock()
+    policy._postprocess_lock = Lock()
     policy._preparation_lock = Lock()
     policy.chunk_scheduling_mode = "SYNC" if scheduling_mode == "RTC" else "RTC"
     policy.rtc_config = RTCConfig(mode=rtc_mode)
@@ -1189,6 +1262,8 @@ def test_infer_records_model_action_names_and_source_step_anchor(
     policy.training_rtc_max_delay = 4
     policy.preprocessor = lambda batch: batch
     policy.postprocessor = lambda actions: actions
+    from lerobot.scripts.pi05_processor_cache import PostprocessInputContext
+    policy._postprocess_input_context = PostprocessInputContext(SimpleNamespace(steps=[]))
     predict_calls = []
 
     def predict(_batch, **kwargs):
@@ -1200,8 +1275,11 @@ def test_infer_records_model_action_names_and_source_step_anchor(
     raw_batch = _RecordedImageBatch()
     raw_batch.model_image_history = b"selected-image-window"
     policy._make_batch = lambda _packet: raw_batch
-    policy._previous_prefix = lambda _packet: None
+    policy._previous_prefix = lambda _packet, _prepared=None: None
     policy._b2_velocity_filter_context = lambda _packet: (torch.zeros(3), None)
+    policy._records_lock = Condition()
+    policy._records = {}
+    policy._latest_record = None
     policy.postprocessed_action_names = model_names
     policy.model_action_names = model_names
     policy.discrete_action_training_mode = "continuous_flow"
@@ -1295,6 +1373,10 @@ def test_completion_stops_motion_at_the_first_true_row() -> None:
 def _completion_engine(enabled):
     from lerobot.scripts.pi05_ready_input import LatestReadyInput
     policy = AsyncRTCPolicy.__new__(AsyncRTCPolicy)
+    policy.model_admission = None
+    policy._generated_reference = None
+    policy._model_revision = 0
+    policy._stop = Event()
     policy._records_lock = Condition()
     policy._mailbox_condition = __import__("threading").Condition()
     actions = torch.zeros((3, len(EXECUTION_ACTION_NAMES)))
@@ -1304,6 +1386,7 @@ def _completion_engine(enabled):
     policy._mailbox = None
     policy._mailbox_version = 0
     policy._input_pipeline = LatestReadyInput(lambda p: p)
+    policy._result_pipeline = ResultSlots(lambda x:x,lambda x:None)
     policy._control_epoch = 0
     policy._task_complete_latched = False
     policy.stop_on_model_task_complete = enabled
@@ -1338,10 +1421,13 @@ def test_direct_inference_is_not_enqueued_and_preserves_completion_context():
     policy = _completion_engine(True)
     policy._request_gate = Lock()
     policy._model_lock = Lock()
+    policy._postprocess_lock = Lock()
     policy._latest_record = None
     policy._inference_count = 0
     policy.recorder.action = lambda _: None
-    policy._infer_unlocked = lambda p: SimpleNamespace(sequence=5, control_epoch=p.control_epoch)
+    policy._prepare_input = lambda p: SimpleNamespace(model_revision=0)
+    policy._predict_unlocked = lambda p, prepared: dict(record=SimpleNamespace(sequence=5, control_epoch=p.control_epoch))
+    policy._finish_prediction = lambda value:value['record']
     packet = SimpleNamespace(control_epoch=0, sim_step=10, active_sequence=4, active_index=2)
     record = policy.infer_request(packet)
     assert policy._task_complete_latched
@@ -1409,6 +1495,29 @@ def test_http_direct_inference_and_async_submission_share_complete_packet(model_
         assert schema["endpoints"]["infer"] == "/v1/infer"
 
 
+def test_http_prepare_matches_inprocess_deferred_decode(model_http,monkeypatch):
+    from urllib import request
+    import lerobot.scripts.pi05_vla_server as server_module
+    url,engine=model_http
+    decoder=server_module.decode_observation_packet
+    calls=[]
+    def decode(*args,**kwargs):
+        calls.append(kwargs)
+        return decoder(*args,**kwargs)
+    monkeypatch.setattr(server_module,'decode_observation_packet',decode)
+    req=request.Request(url+'/v1/preparations',data=_complete_packet(),
+        headers={'Content-Type':'application/x-npz'})
+    with request.urlopen(req) as response:
+        assert response.status==202
+        assert json.load(response)['accepted_step']==12
+    engine.submit.assert_called_once()
+    packet=engine.submit.call_args.args[0]
+    assert engine.submit.call_args.kwargs==dict(preparation_only=True)
+    assert packet.base_rgb is None and packet.wrist_rgb is None
+    assert packet.decoded_images is None
+    assert calls[0]['decode_current'] is False and calls[0]['decode_window'] is False
+
+
 def test_http_array_wire_and_keepalive(model_http):
     import http.client
     from urllib.parse import urlsplit
@@ -1444,10 +1553,26 @@ def test_http_array_wire_and_keepalive(model_http):
     ("/v1/infer", b"bad", "application/x-npz", 400, "invalid_input"),
     ("/v1/infer", b"x" * (1024 * 1024 + 1), "application/x-npz", 413, "payload_too_large"),
     ("/unknown", b"x", "application/x-npz", 404, "not_found"),
-])
+], ids=lambda value: 'bytes-' + str(len(value)) if isinstance(value, bytes) else None)
 def test_http_errors_have_machine_readable_codes(model_http, path, body, content_type, status, code):
     from urllib import request, error
     url, _ = model_http
+    if status == 413:
+        import http.client
+        from urllib.parse import urlsplit
+        target = urlsplit(url)
+        connection = http.client.HTTPConnection(target.hostname, target.port, timeout=2)
+        try:
+            # Rejection is based on Content-Length. Do not race an early 413
+            # and connection close against urllib streaming a megabyte body.
+            connection.request('POST', path, headers={'Content-Type': content_type,
+                                                     'Content-Length': str(len(body))})
+            response = connection.getresponse()
+            assert response.status == status
+            assert json.load(response)['error']['code'] == code
+        finally:
+            connection.close()
+        return
     req = request.Request(url + path, data=body, headers={"Content-Type": content_type})
     with pytest.raises(error.HTTPError) as caught:
         request.urlopen(req)
@@ -1550,6 +1675,9 @@ def test_zero_time_constant_disables_b2_velocity_smoothing() -> None:
 
 def test_rtc_chunk_smoothing_continues_from_last_executed_command() -> None:
     policy = AsyncRTCPolicy.__new__(AsyncRTCPolicy)
+    policy.model_admission = None
+    policy._generated_reference = None
+    policy._model_revision = 0
     policy.chunk_scheduling_mode = "RTC"
     policy.action_names = EXECUTION_ACTION_NAMES
     policy._records_lock = Lock()
@@ -1569,6 +1697,9 @@ def test_rtc_chunk_smoothing_continues_from_last_executed_command() -> None:
 
 def test_first_chunk_smoothing_uses_observed_body_velocity() -> None:
     policy = AsyncRTCPolicy.__new__(AsyncRTCPolicy)
+    policy.model_admission = None
+    policy._generated_reference = None
+    policy._model_revision = 0
     policy.chunk_scheduling_mode = "RTC"
     policy.action_names = EXECUTION_ACTION_NAMES
     policy._records_lock = Lock()
@@ -1589,6 +1720,9 @@ def test_first_chunk_smoothing_uses_observed_body_velocity() -> None:
 
 def test_sync_server_disables_rtc_prefix_delay_and_previous_velocity_context() -> None:
     policy = AsyncRTCPolicy.__new__(AsyncRTCPolicy)
+    policy.model_admission = None
+    policy._generated_reference = None
+    policy._model_revision = 0
     policy.chunk_scheduling_mode = "SYNC"
     policy.rtc_config = RTCConfig(mode="inference")
     policy.low_level_hz = 50.0
@@ -1604,6 +1738,9 @@ def test_sync_server_disables_rtc_prefix_delay_and_previous_velocity_context() -
 
 def test_chunk_scheduling_mode_switch_updates_rtc_without_reloading_policy() -> None:
     policy = AsyncRTCPolicy.__new__(AsyncRTCPolicy)
+    policy.model_admission = None
+    policy._generated_reference = None
+    policy._model_revision = 0
     policy.chunk_scheduling_mode = "RTC"
     policy.rtc_config = RTCConfig(mode="inference")
 
@@ -1628,6 +1765,9 @@ def test_chunk_scheduling_mode_switch_updates_rtc_without_reloading_policy() -> 
 
 def test_task_complete_termination_switch_updates_worker_without_reloading_policy() -> None:
     policy = AsyncRTCPolicy.__new__(AsyncRTCPolicy)
+    policy.model_admission = None
+    policy._generated_reference = None
+    policy._model_revision = 0
     policy.stop_on_model_task_complete = False
     policy._task_complete_latched = True
 
@@ -1649,6 +1789,9 @@ def test_task_complete_termination_switch_updates_worker_without_reloading_polic
 
 def test_rtc_server_keeps_prefix_and_measured_delay_behavior() -> None:
     policy = AsyncRTCPolicy.__new__(AsyncRTCPolicy)
+    policy.model_admission = None
+    policy._generated_reference = None
+    policy._model_revision = 0
     policy.chunk_scheduling_mode = "RTC"
     policy.device = torch.device("cpu")
     policy.low_level_hz = 50.0
@@ -1659,6 +1802,7 @@ def test_rtc_server_keeps_prefix_and_measured_delay_behavior() -> None:
     policy._latest_record = SimpleNamespace(sequence=7, source_step=9, control_epoch=0,
         original=torch.arange(12).reshape(4, 3).float())
     policy._records={7:policy._latest_record}
+    policy._generated_reference = policy._latest_record
     policy.recorder = SimpleNamespace(event=lambda *_args, **_kwargs: None)
     policy._mailbox_condition = Lock()
     packet = SimpleNamespace(active_sequence=3, active_index=99, sim_step=10, control_epoch=0,

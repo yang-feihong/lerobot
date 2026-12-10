@@ -223,12 +223,17 @@ def semantic_sample_views(catalog, episode, frame, state_instruction_matrix=None
     return tuple(v for v in views if semantic_view_start_allowed(catalog, v, episode, frame))
 
 
-def load_semantic_views(path: str | Path) -> SemanticViewCatalog:
+def load_semantic_views(path: str | Path, *, task_namespaces: list[str] | None = None,
+                        task_source_groups: dict[str, list[str]] | None = None) -> SemanticViewCatalog:
     path = Path(path).expanduser().resolve()
     payload_bytes = path.read_bytes()
     payload = json.loads(payload_bytes)
     if payload.get("format") != FORMAT or payload.get("version") != VERSION:
         raise ValueError(f"Unsupported semantic-view sidecar: {path}")
+    from lerobot.semantic_tasks import namespace_semantic_payload
+
+    payload = namespace_semantic_payload(payload, [] if task_namespaces is None else task_namespaces,
+                                         task_source_groups)
     intents = payload.get("intents")
     episodes = payload.get("episodes")
     if not isinstance(intents, dict) or not isinstance(episodes, dict):
@@ -329,9 +334,11 @@ def load_semantic_views(path: str | Path) -> SemanticViewCatalog:
         boundaries = json.loads(boundaries_path.read_text())
         physical_segments = {}
         for episode_key, entry in boundaries["episodes"].items():
+            if task_namespaces and episode_key not in payload['episodes']:
+                continue
             physical_segments[int(episode_key)] = tuple(
                 SemanticSegment(
-                    phase,
+                    f"{payload['episodes'][episode_key]['task_family']}::{phase}" if task_namespaces else phase,
                     int(definition["frame_start"]),
                     int(definition["frame_stop"]),
                     str(definition["source_group"]),

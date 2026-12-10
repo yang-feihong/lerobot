@@ -4,16 +4,20 @@ import json
 from pathlib import Path
 
 from dataset_release import read, resolve_release, verify_release
-from semantic_plan import load_plan, resolve_task, selected_matrix, state_weights, validate_sidecar
+from semantic_plan import load_plan, resolve_task, selected_matrix, state_weights, task_namespaces, validate_sidecar
 
 
 def request_for_job(payload, task_id):
     task=resolve_task(payload,task_id)
     if task["semantic_views_file"] != "semantic_views.json":
         raise ValueError("Published releases use only meta/semantic_views.json; remove the manual sidecar override")
-    return {"recipe":task.get("data_recipe",task.get("dataset_family")),
+    request = {"recipe":task.get("data_recipe",task.get("dataset_family")),
             "state_weights":state_weights(payload,task_id),
             "state_instruction_matrix":selected_matrix(payload,task_id)}
+    namespaces = task_namespaces(payload, task_id)
+    if namespaces:
+        request["task_namespaces"] = namespaces
+    return request
 
 
 def resolve(datasets_root,payload,task_id,checkpoint=None):

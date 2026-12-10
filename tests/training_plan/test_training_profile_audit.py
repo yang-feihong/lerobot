@@ -26,6 +26,14 @@ def test_complete_reference_contract_passes_and_ignores_only_declared_data_field
     assert compare_profile(PROFILE, training, policy, PROFILE["adapter_schema"])["ok"]
 
 
+def test_initialization_statistics_path_is_audited_as_run_provenance():
+    training, policy = values()
+    training['initialization_stats_path'] = '/run/pi05_transformed_action_stats.json'
+    report = compare_profile(PROFILE, training, policy, PROFILE['adapter_schema'])
+    assert report['ok']
+    assert report['initialization_stats_path'] == training['initialization_stats_path']
+
+
 @pytest.mark.parametrize("frame", ["legacy", "physical"])
 def test_model_tool_frame_is_a_recorded_run_choice_not_architecture_drift(frame):
     training, policy = values()
@@ -33,6 +41,15 @@ def test_model_tool_frame_is_a_recorded_run_choice_not_architecture_drift(frame)
     report = compare_profile(PROFILE, training, policy, PROFILE["adapter_schema"])
     assert report["ok"]
     assert report["model_ee_frame"] == frame
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_state_history_augmentation_is_audited_without_changing_architecture(enabled):
+    training, policy = values()
+    policy["state_history_augmentation"] = enabled
+    report = compare_profile(PROFILE, training, policy, PROFILE["adapter_schema"])
+    assert report["ok"]
+    assert report["state_history_augmentation"] == enabled
 
 
 @pytest.mark.parametrize("source", ["control_action", "recorded_action"])

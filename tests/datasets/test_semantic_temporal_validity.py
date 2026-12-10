@@ -21,6 +21,7 @@ def fixture():
     history = RandomHistorySamplingConfig(("base", "wrist"), 6, 50, 0.5, 0.15, 0.05, 0.25, 1.0)
     reader = DatasetReader.__new__(DatasetReader)
     reader._random_history_sampling = history
+    reader._state_history_sampling = None
     reader._random_history_rng = Random(123)
     reader._valid_frame_ranges = None
     reader._semantic_catalog = None

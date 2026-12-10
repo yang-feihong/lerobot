@@ -17,6 +17,7 @@ class FakeWandB:
 
 def test_grouped_logger_preserves_top_level_groups() -> None:
     logger = WandBLogger.__new__(WandBLogger)
+    logger._local_recorder = None
     logger._wandb = FakeWandB()
     logger._wandb_custom_step_key = None
     logger._define_default_metrics()
@@ -43,6 +44,7 @@ def test_grouped_logger_preserves_top_level_groups() -> None:
 
 def test_grouped_logger_ignores_non_scalar_values() -> None:
     logger = WandBLogger.__new__(WandBLogger)
+    logger._local_recorder = None
     logger._wandb = FakeWandB()
 
     logger.log_grouped_dict({"overview/train_loss": 1.0, "ignored": SimpleNamespace()}, step=3)

@@ -22,6 +22,8 @@ import re
 import types
 from collections import deque
 from contextlib import nullcontext
+from copy import deepcopy
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, Unpack
 
@@ -57,6 +59,7 @@ from lerobot.utils.constants import (
     OBS_LANGUAGE_ATTENTION_MASK,
     OBS_LANGUAGE_TOKENS,
     OBS_STATE,
+    STATE_TIMES,
     OPENPI_ATTENTION_MASK_VALUE,
 )
 from lerobot.utils.reset_presets import PRESET_ID_KEY, PRESET_VALID_KEY
@@ -69,6 +72,8 @@ from ..rtc.training_rtc import (
     sample_training_rtc_delay,
 )
 from .b2_action_transform import EE_DELTA_VALID_KEY
+from .command_memory import reference_command_memory
+from .ee_reference_contract import command_memory_enabled, command_lookup_frames, reference_only
 from .configuration_pi05 import DEFAULT_IMAGE_SIZE, PI05Config
 from .image_frame_mask import mask_image_frames
 from .reset_preset_head import ResetPresetHead, reset_preset_loss
@@ -444,6 +449,7 @@ def _mem_temporal_pos_emb(
     *,
     step_scale: float = 1.0,
     include_current: bool = True,
+    time_offsets: Tensor | None = None,
 ):
     """Fixed sinusoidal temporal embedding for MEM-style memory tokens.
 
@@ -458,18 +464,22 @@ def _mem_temporal_pos_emb(
 
     stop = 1 if include_current else 0
     start = -(num_frames - 1) if include_current else -num_frames
-    pos = torch.arange(start, stop, device=device, dtype=torch.float32) * step_scale
+    pos = (
+        torch.arange(start, stop, device=device, dtype=torch.float32) * step_scale
+        if time_offsets is None
+        else time_offsets.to(device=device, dtype=torch.float32)
+    )
 
     half = dim // 2
     freqs = torch.exp(
         -math.log(10000.0) * torch.arange(half, device=device, dtype=torch.float32) / max(half - 1, 1)
     )
-    args = pos[:, None] * freqs[None, :]
+    args = pos[..., None] * freqs
     emb = torch.cat([torch.sin(args), torch.cos(args)], dim=-1)
 
     # Make current frame t=0 exactly zero.
     if include_current:
-        emb = emb - emb[-1:, :]
+        emb = emb - emb[..., -1:, :]
     return emb.to(dtype=dtype)
 
 
@@ -704,7 +714,9 @@ def _resolve_mem_vit_checkpoint(checkpoint_path: str | Path) -> Path:
 def _load_mem_vit_vision_checkpoint(vision_tower: nn.Module, checkpoint_path: str | Path) -> None:
     path = _resolve_mem_vit_checkpoint(checkpoint_path)
 
-    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    logging.info("Mapping MEM-ViT checkpoint from %s", path)
+    # Distillation archives also contain optimizer state; touch only vision tensors.
+    checkpoint = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
     if not isinstance(checkpoint, dict) or "student_vision_tower" not in checkpoint:
         raise RuntimeError(f"Invalid MEM-ViT checkpoint, missing 'student_vision_tower': {path}")
 
@@ -1089,7 +1101,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         self.time_mlp_out = nn.Linear(action_expert_config.width, action_expert_config.width)
         if config.state_action_encoding == "continuous":
             self.state_memory_proj = nn.Linear(config.max_state_dim, paligemma_config.width)
-        if config.action_history_enabled:
+        if command_memory_enabled(config):
             self.action_memory_proj = nn.Linear(config.max_action_history_dim, paligemma_config.width)
 
         # Initialize gradient checkpointing flag
@@ -1167,7 +1179,10 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         return time.to(dtype=torch.float32, device=device)
 
     def embed_state_memory(
-        self, state: torch.Tensor | None, state_memory_mask: torch.Tensor | None = None
+        self,
+        state: torch.Tensor | None,
+        state_memory_mask: torch.Tensor | None = None,
+        state_time_offsets: Tensor | None = None,
     ) -> torch.Tensor | None:
         if self.config.state_action_encoding != "continuous":
             return None
@@ -1178,6 +1193,8 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         if state.ndim != 3:
             raise ValueError(f"Expected MEM state memory as [B,K,D] or [B,D], got {tuple(state.shape)}")
         num_frames = state.shape[1]
+        if state_time_offsets is not None and state_time_offsets.shape != state.shape[:2]:
+            raise ValueError("State history timestamps must match the sampled state window")
         if state_memory_mask is not None and state_memory_mask.shape != state.shape[:2]:
             raise ValueError(
                 f"State memory mask shape {tuple(state_memory_mask.shape)} does not match "
@@ -1203,18 +1220,19 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             device=state_emb.device,
             dtype=state_emb.dtype,
             step_scale=self.config.state_history_frame_interval_seconds,
+            time_offsets=state_time_offsets,
         )
-        return state_emb + temporal_emb[None, :, :]
+        return state_emb + temporal_emb
 
     def embed_action_memory(
         self, action_history: torch.Tensor | None, action_history_mask: torch.Tensor | None = None
     ) -> torch.Tensor | None:
-        if not self.config.action_history_enabled:
+        if not command_memory_enabled(self.config):
             return None
         if action_history is None:
             raise ValueError(
-                "action_history_enabled=true requires observation.action_history. "
-                "Training obtains it from the dataset; deployment must provide previously executed actions."
+                "The versioned EE/command input protocol requires observation.action_history. "
+                "EE-reference-only uses one valid EE reference token; legacy uses executed command history."
             )
         if action_history.ndim == 2:
             action_history = action_history[:, None, :]
@@ -1223,7 +1241,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
                 f"Expected action history as [B,K,D] or [B,D], got {tuple(action_history.shape)}"
             )
         num_frames = action_history.shape[1]
-        max_frames = self.config.state_num_frames - 1
+        max_frames = command_lookup_frames(self.config)
         if num_frames > max_frames:
             raise ValueError(f"Action history has {num_frames} frames, configured maximum is {max_frames}.")
         if action_history_mask is not None and action_history_mask.shape != action_history.shape[:2]:
@@ -1235,12 +1253,13 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         if self.action_memory_proj.weight.dtype == torch.float32:
             action_history = action_history.to(torch.float32)
         action_emb = self._apply_checkpoint(self.action_memory_proj, action_history)
+        if reference_only(self.config):
+            return action_emb
+        # Frozen 1106/1108 protocol: all temporal command slots, with their
+        # original physical-time positional encoding, not a collapsed anchor.
         temporal_emb = _mem_temporal_pos_emb(
-            num_frames,
-            action_emb.shape[-1],
-            device=action_emb.device,
-            dtype=action_emb.dtype,
-            step_scale=self.config.state_history_frame_interval_seconds,
+            num_frames, action_emb.shape[-1], device=action_emb.device,
+            dtype=action_emb.dtype, step_scale=self.config.state_history_frame_interval_seconds,
             include_current=False,
         )
         return action_emb + temporal_emb[None, :, :]
@@ -1256,6 +1275,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         image_memory_masks=None,
         state_memory_mask: torch.Tensor | None = None,
         action_history_mask: torch.Tensor | None = None,
+        state_time_offsets: Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Embed images with SigLIP and language tokens with embedding layer."""
         embs = []
@@ -1278,7 +1298,9 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             pad_masks.append(img_mask[:, None].expand(bsize, num_img_embs))
             att_masks += [0] * num_img_embs
 
-        state_emb = self.embed_state_memory(state, state_memory_mask=state_memory_mask)
+        state_emb = self.embed_state_memory(
+            state, state_memory_mask=state_memory_mask, state_time_offsets=state_time_offsets
+        )
         if state_emb is not None:
             bsize, num_state_tokens = state_emb.shape[:2]
             embs.append(state_emb)
@@ -1390,6 +1412,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         image_memory_masks=None,
         state_memory_mask=None,
         action_history_mask=None,
+        state_time_offsets=None,
         return_action_features: bool = False,
     ) -> Tensor | tuple[Tensor, Tensor]:
         """Do a full training forward pass and compute the loss."""
@@ -1411,6 +1434,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             image_memory_masks=image_memory_masks,
             state_memory_mask=state_memory_mask,
             action_history_mask=action_history_mask,
+            state_time_offsets=state_time_offsets,
         )
         suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(x_t, time)
 
@@ -1757,6 +1781,126 @@ def preprocess_pi05_images(batch, config, device, *, mem_vit_window_num_frames=N
     return images, img_masks, image_memory_masks
 
 
+@dataclass(frozen=True)
+class PI05OutputDecoder:
+    action_dim: int
+    action_names: tuple[str, ...]
+    structured: bool
+    reset_selector: bool
+    gripper_negative_true: bool
+    arm_mode_crf: object = None
+    gripper_state_crf: object = None
+
+    @classmethod
+    def from_policy(cls, policy, *, snapshot=True):
+        config = policy.config
+        structured = config.discrete_action_training_mode == "structured_temporal"
+
+        def head(name):
+            if not structured:
+                return None
+            value = getattr(policy.model, name)
+            return deepcopy(value).cpu().eval().requires_grad_(False) if snapshot else value
+
+        return cls(
+            config.output_features[ACTION].shape[0],
+            tuple(config.action_feature_names or ()),
+            structured,
+            config.action_predict_reset_preset,
+            config.action_gripper_target_true_side == "negative",
+            head("arm_mode_crf"),
+            head("gripper_state_crf"),
+        )
+
+    def __call__(self, sampled, *, return_reset_presets=False):
+        if self.structured or self.reset_selector:
+            actions, structured_logits = sampled
+        else:
+            actions = sampled
+        actions = actions[:, :, : self.action_dim]
+        if self.structured:
+            names = {name: index for index, name in enumerate(self.action_names)}
+            arm_mode = self.arm_mode_crf.decode(structured_logits["arm_mode"])
+            gripper = self.gripper_state_crf.decode(structured_logits["gripper_state"])
+            complete = absorbing_bool_decode(structured_logits["task_complete"])
+            actions[:, :, names["arm_teleop_inactive"]] = torch.where(arm_mode == 1, 1.0, -1.0)
+            actions[:, :, names["arm_reset"]] = torch.where(arm_mode == 2, 1.0, -1.0)
+            gripper_true = torch.where(gripper.bool(), 1.0, -1.0)
+            if self.gripper_negative_true:
+                gripper_true = -gripper_true
+            actions[:, :, names["gripper_target"]] = gripper_true
+            actions[:, :, names["task_complete"]] = torch.where(complete, 1.0, -1.0)
+        if return_reset_presets:
+            if not self.reset_selector:
+                raise ValueError("Legacy policy has no reset selector; execution must use middle")
+            if not torch.isfinite(structured_logits["reset_preset"]).all():
+                raise ValueError("Nonfinite reset selector logits; refusing to execute")
+            return actions, structured_logits["reset_preset"].argmax(dim=-1)
+        return actions
+
+
+@dataclass(frozen=True)
+class PreparedPI05Input:
+    images: list[Tensor]
+    image_masks: list[Tensor]
+    image_memory_masks: list[Tensor | None]
+    tokens: Tensor
+    token_mask: Tensor
+    sample_kwargs: dict
+
+
+def prepare_pi05_inference_inputs(policy, batch, *, prepared_images=None, device):
+    """Finalize source-bound sample arguments; no network call, noise or RTC.
+
+    The caller owns its preparation stream and waits for it before publishing
+    readiness. Every tensor is a private snapshot, never mutable batch storage.
+    This same function is used by local PyTorch and the generic native ABI.
+    """
+    from .ee_reference_contract import assert_policy_inference_supported
+    assert_policy_inference_supported(policy.config)
+    if prepared_images is None:
+        window, _, memory = policy._mem_vit_window_plan(batch, randomize=False, preserve_input_window=True)
+        prepared_images = policy._preprocess_images(
+            batch, mem_vit_window_num_frames=window, mem_vit_memory_mask=memory
+        )
+    images, masks, image_memory = (
+        [None if value is None else value.to(device, non_blocking=True, copy=True) for value in group]
+        for group in prepared_images
+    )
+    static = {}
+    if policy.config.state_action_encoding == "continuous":
+        window, _, valid = policy._fixed_memory_window_plan(
+            batch, key=OBS_STATE, max_frames=policy.config.state_num_frames, preserve_input_window=True
+        )
+        static["state"] = policy._prepare_state_history(batch, window)
+        static["state_memory_mask"] = valid
+    if policy.config.mem_vit_enabled:
+        static["image_memory_masks"] = image_memory
+    if command_memory_enabled(policy.config):
+        window, _, valid = policy._fixed_memory_window_plan(
+            batch,
+            key=OBS_ACTION_HISTORY,
+            max_frames=command_lookup_frames(policy.config),
+            allow_empty=True,
+            preserve_input_window=True,
+        )
+        history = policy._prepare_action_history(batch, window)
+        static["action_history"], static["action_history_mask"] = policy._select_command_memory(
+            batch, history, valid
+        )
+    for key, value in static.items():
+        if isinstance(value, Tensor):
+            static[key] = value.to(device, non_blocking=True, copy=True)
+    return PreparedPI05Input(
+        images,
+        masks,
+        image_memory,
+        batch[OBS_LANGUAGE_TOKENS].to(device, non_blocking=True, copy=True),
+        batch[OBS_LANGUAGE_ATTENTION_MASK].to(device, non_blocking=True, copy=True),
+        static,
+    )
+
+
 class PI05Policy(PreTrainedPolicy):
     """PI05 Policy for LeRobot."""
 
@@ -1807,7 +1951,7 @@ class PI05Policy(PreTrainedPolicy):
             full_train_modules.append(self.model.reset_preset_head)
         if self.config.state_action_encoding == "continuous":
             full_train_modules.append(self.model.state_memory_proj)
-        if self.config.action_history_enabled:
+        if command_memory_enabled(self.config):
             full_train_modules.append(self.model.action_memory_proj)
         if self.config.discrete_action_training_mode == "structured_temporal":
             full_train_modules.extend(
@@ -1935,6 +2079,7 @@ class PI05Policy(PreTrainedPolicy):
         strict: bool = True,
         checkpoint_metadata_path: str | Path | None = None,
         restore_checkpoint_camera_metadata: bool = True,
+        base_state_cache=None,
         **kwargs,
     ) -> T:
         """Override the from_pretrained method to handle key remapping and display important disclaimer."""
@@ -1973,9 +2118,20 @@ class PI05Policy(PreTrainedPolicy):
                 local_files_only=local_files_only,
                 revision=revision,
             )
+        config._inference_checkpoint_path = str(checkpoint_metadata_path or pretrained_name_or_path)
+        from .ee_reference_contract import assert_policy_inference_supported
+        assert_policy_inference_supported(config)
         # Initialize model without loading weights
         # Check if dataset_stats were provided in kwargs
         model = cls(config, **kwargs)
+
+        cached = base_state_cache.restore(model) if base_state_cache is not None else None
+        if cached is not None:
+            if model.config.mem_vit_checkpoint is not None and not model.config.mem_vit_base_weights_embedded:
+                if not base_state_cache.has_complete_vision(model):
+                    raise RuntimeError("Reusable base cache has incomplete MEM vision weights")
+            logging.info("Reused pristine device base tensors: %.3f GiB", base_state_cache.reused_bytes / 2**30)
+            return model
 
         # Load state dict (expects keys with "model." prefix)
         try:
@@ -2066,6 +2222,16 @@ class PI05Policy(PreTrainedPolicy):
                 model.model.paligemma_with_expert.paligemma.model.vision_tower,
                 model.config.mem_vit_checkpoint,
             )
+
+        if base_state_cache is not None:
+            mem_keys = ({key for key in model.state_dict() if
+                         key.startswith("model.paligemma_with_expert.paligemma.model.vision_tower.")}
+                        if model.config.mem_vit_checkpoint is not None
+                        and not model.config.mem_vit_base_weights_embedded else set())
+            # Capture before PEFT insertion. Full-trained modules are restored
+            # into modules_to_save copies, not these pristine originals. A
+            # version change invalidates the cache rather than reusing task data.
+            base_state_cache.capture(model, set(remapped_state_dict) - set(unexpected_keys), mem_keys)
 
         return model
 
@@ -2289,16 +2455,23 @@ class PI05Policy(PreTrainedPolicy):
         return state[:, -window_num_frames:, :]
 
     def _prepare_action_history(self, batch: dict[str, Tensor], window_num_frames: int) -> Tensor | None:
-        if not self.config.action_history_enabled:
+        if not command_memory_enabled(self.config):
             return None
         action_history = batch[OBS_ACTION_HISTORY]
-        if self.config.action_history_ee_semantics in {"active_only_v1", "mode_reset_target_v2"}:
+        if reference_only(self.config) or self.config.action_history_ee_semantics in {"active_only_v1", "mode_reset_target_v2"}:
             feature_pad = batch[f"{OBS_ACTION_HISTORY}_feature_is_pad"]
             if feature_pad.shape != action_history.shape or feature_pad.dtype != torch.bool:
                 raise ValueError("Action history feature mask does not match its input")
             # Mask AFTER normalization: zero is a neutral projection contribution,
             # not an invented absolute EE pose at the coordinate origin.
             action_history = action_history.masked_fill(feature_pad, 0)
+        if reference_only(self.config):
+            from .action_history import action_history_schema
+            names = action_history_schema(self.config)[0]
+            non_ee = [i for i, name in enumerate(names) if not name.startswith("height_invariant_ee_")]
+            # This is a model contract, not optional client-provided masking.
+            action_history = action_history.clone()
+            action_history[..., non_ee] = 0
         if action_history.ndim == 2:
             return action_history[:, None, :]
         if action_history.ndim != 3:
@@ -2306,6 +2479,19 @@ class PI05Policy(PreTrainedPolicy):
                 f"Expected {OBS_ACTION_HISTORY} as [B,K,D] or [B,D], got {tuple(action_history.shape)}"
             )
         return action_history[:, -window_num_frames:, :]
+
+    def _select_command_memory(self, batch, history, mask):
+        if not reference_only(self.config):
+            return history, mask
+        from .action_history import action_history_schema
+
+        names = action_history_schema(self.config)[0]
+        ee_columns = [i for i, name in enumerate(names) if name.startswith("height_invariant_ee_")]
+        feature_pad = batch.get(f"{OBS_ACTION_HISTORY}_feature_is_pad")
+        ee_valid = mask
+        if feature_pad is not None and ee_columns:
+            ee_valid = mask & ~feature_pad[:, -history.shape[1] :, ee_columns].any(dim=-1)
+        return reference_command_memory(history, mask, ee_valid)
 
     def _preprocess_images(self, batch, *, mem_vit_window_num_frames=None, mem_vit_memory_mask=None):
         return preprocess_pi05_images(batch, self.config, next(self.parameters()).device,
@@ -2321,6 +2507,30 @@ class PI05Policy(PreTrainedPolicy):
             )
         return preprocess_pi05_images(batch, self.config, torch.device("cpu"),
             mem_vit_window_num_frames=window, mem_vit_memory_mask=memory_mask)
+
+    def prepare_inference_noise(self, *, seed=None):
+        from lerobot.scripts.pi05_sampling import prepare_flow_noise
+        return prepare_flow_noise(self.config, next(self.parameters()).device, seed=seed,
+                                  sample=self.model.sample_noise)
+
+    def prepare_inference_inputs(self, batch, *, prepared_images=None):
+        ready = prepare_pi05_inference_inputs(
+            self, batch, prepared_images=prepared_images, device=next(self.parameters()).device
+        )
+        # Native packages retain their declared unpadded ABI. Local projectors
+        # consume padded tensors: finalize those layouts and casts here too.
+        for key, width, name in (
+            ("state", self.config.max_state_dim, "state_memory_proj"),
+            ("action_history", self.config.max_action_history_dim, "action_memory_proj"),
+        ):
+            value = ready.sample_kwargs.get(key)
+            if value is not None:
+                value = pad_vector(value, width)
+                projection = getattr(self.model, name, None)
+                if projection is not None and projection.weight.dtype == torch.float32:
+                    value = value.to(torch.float32)
+                ready.sample_kwargs[key] = value
+        return ready
 
     def prepare_action(self, batch):
         """Pad action"""
@@ -2978,89 +3188,40 @@ class PI05Policy(PreTrainedPolicy):
 
     @torch.no_grad()
     def predict_action_chunk_in_eval(
-        self, batch: dict[str, Tensor], *, return_reset_presets: bool = False,
+        self,
+        batch: dict[str, Tensor],
+        *,
+        return_reset_presets: bool = False,
         **kwargs: Unpack[ActionSelectKwargs],
     ) -> Tensor | tuple[Tensor, Tensor]:
         """Predict a chunk when the caller owns the policy's evaluation mode."""
+        sampled = self.predict_action_chunk_raw_in_eval(batch, **kwargs)
+        # Offline callers retain the ordinary synchronous policy API. Serving
+        # snapshots this decoder once per model version and runs it elsewhere.
+        return PI05OutputDecoder.from_policy(self, snapshot=False)(
+            sampled, return_reset_presets=return_reset_presets
+        )
+
+    def create_output_decoder(self):
+        return PI05OutputDecoder.from_policy(self)
+
+    @torch.no_grad()
+    def predict_action_chunk_raw_in_eval(self, batch, **kwargs):
+        """Network sampling only; output classification belongs to its consumer."""
+        from .ee_reference_contract import assert_policy_inference_supported
+        assert_policy_inference_supported(self.config)
         if self.training:
             raise RuntimeError("Evaluation-only prediction requires policy.eval()")
-
-        # Prepare inputs
-        mem_vit_window_num_frames, _mem_vit_lengths, mem_vit_memory_mask = self._mem_vit_window_plan(
-            batch, randomize=False, preserve_input_window=True
+        prepared = kwargs.pop("prepared_images", None)
+        ready = (
+            prepared
+            if isinstance(prepared, PreparedPI05Input)
+            else self.prepare_inference_inputs(batch, prepared_images=prepared)
         )
-        state_window_num_frames, _state_lengths, state_memory_mask = (
-            self._fixed_memory_window_plan(
-                batch,
-                key=OBS_STATE,
-                max_frames=self.config.state_num_frames,
-                preserve_input_window=True,
-            )
-            if self.config.state_action_encoding == "continuous"
-            else (1, None, None)
+        kwargs.update(ready.sample_kwargs)
+        return self.model.sample_actions(
+            ready.images, ready.image_masks, ready.tokens, ready.token_mask, **kwargs
         )
-        prepared_images = kwargs.pop("prepared_images", None)
-        if prepared_images is None:
-            images, img_masks, image_memory_masks = self._preprocess_images(
-                batch,
-                mem_vit_window_num_frames=mem_vit_window_num_frames,
-                mem_vit_memory_mask=mem_vit_memory_mask,
-            )
-        else:
-            device = next(self.parameters()).device
-            images, img_masks, image_memory_masks = (
-                [None if value is None else value.to(device) for value in group]
-                for group in prepared_images
-            )
-        tokens, masks = batch[f"{OBS_LANGUAGE_TOKENS}"], batch[f"{OBS_LANGUAGE_ATTENTION_MASK}"]
-
-        # Sample actions using the model (pass through RTC kwargs, no separate state needed for PI05)
-        if self.config.state_action_encoding == "continuous":
-            kwargs["state"] = self._prepare_state_history(batch, state_window_num_frames)
-            kwargs["state_memory_mask"] = state_memory_mask
-        if self.config.mem_vit_enabled:
-            kwargs["image_memory_masks"] = image_memory_masks
-        if self.config.action_history_enabled:
-            action_window, _action_lengths, action_mask = self._fixed_memory_window_plan(
-                batch,
-                key=OBS_ACTION_HISTORY,
-                max_frames=self.config.state_num_frames - 1,
-                allow_empty=True,
-                preserve_input_window=True,
-            )
-            kwargs["action_history"] = self._prepare_action_history(batch, action_window)
-            kwargs["action_history_mask"] = action_mask
-        sampled = self.model.sample_actions(images, img_masks, tokens, masks, **kwargs)
-        if self.config.discrete_action_training_mode == "structured_temporal" or self.config.action_predict_reset_preset:
-            actions, structured_logits = sampled
-        else:
-            actions = sampled
-
-        # Unpad actions to actual action dimension
-        original_action_dim = self.config.output_features[ACTION].shape[0]
-        actions = actions[:, :, :original_action_dim]
-
-        if self.config.discrete_action_training_mode == "structured_temporal":
-            names = list(self.config.action_feature_names or [])
-            name_to_dim = {name: index for index, name in enumerate(names)}
-            arm_mode = self.model.arm_mode_crf.decode(structured_logits["arm_mode"])
-            gripper = self.model.gripper_state_crf.decode(structured_logits["gripper_state"])
-            complete = absorbing_bool_decode(structured_logits["task_complete"])
-            actions[:, :, name_to_dim["arm_teleop_inactive"]] = torch.where(arm_mode == 1, 1.0, -1.0)
-            actions[:, :, name_to_dim["arm_reset"]] = torch.where(arm_mode == 2, 1.0, -1.0)
-            gripper_true = torch.where(gripper.bool(), 1.0, -1.0)
-            if self.config.action_gripper_target_true_side == "negative":
-                gripper_true = -gripper_true
-            actions[:, :, name_to_dim["gripper_target"]] = gripper_true
-            actions[:, :, name_to_dim["task_complete"]] = torch.where(complete, 1.0, -1.0)
-
-        if return_reset_presets:
-            if not self.config.action_predict_reset_preset:
-                raise ValueError("Legacy policy has no reset selector; execution must use middle")
-            if not torch.isfinite(structured_logits["reset_preset"]).all():
-                raise ValueError("Nonfinite reset selector logits; refusing to execute")
-            return actions, structured_logits["reset_preset"].argmax(dim=-1)
-        return actions
 
     def forward(self, batch: dict[str, Tensor], reduction: str = "mean") -> tuple[Tensor, dict]:
         """Run the batch through the model and compute the loss for training.
@@ -3080,7 +3241,7 @@ class PI05Policy(PreTrainedPolicy):
                 batch,
                 key=OBS_STATE,
                 max_frames=self.config.state_num_frames,
-                randomize=self.training,
+                randomize=self.training and STATE_TIMES not in batch,
             )
             if self.config.state_action_encoding == "continuous"
             else (1, None, None)
@@ -3090,6 +3251,8 @@ class PI05Policy(PreTrainedPolicy):
             mem_vit_window_num_frames=mem_vit_window_num_frames,
             mem_vit_memory_mask=mem_vit_memory_mask,
         )
+        from lerobot.common.training_flight_recorder import record_memory_windows
+        record_memory_windows(image=mem_vit_memory_mask, state=state_memory_mask)
         tokens, masks = batch[f"{OBS_LANGUAGE_TOKENS}"], batch[f"{OBS_LANGUAGE_ATTENTION_MASK}"]
 
         actions = self.prepare_action(batch)
@@ -3105,15 +3268,20 @@ class PI05Policy(PreTrainedPolicy):
         action_history = None
         action_history_mask = None
         action_history_lengths = None
-        if self.config.action_history_enabled:
+        if command_memory_enabled(self.config):
             action_window, action_history_lengths, action_history_mask = self._fixed_memory_window_plan(
                 batch,
                 key=OBS_ACTION_HISTORY,
-                max_frames=self.config.state_num_frames - 1,
+                max_frames=command_lookup_frames(self.config),
                 allow_empty=True,
             )
             action_history = self._prepare_action_history(batch, action_window)
+            action_history, action_history_mask = self._select_command_memory(
+                batch, action_history, action_history_mask
+            )
+            action_history_lengths = action_history_mask.sum(dim=1)
 
+        record_memory_windows(action=action_history_mask)
         noise = self.model.sample_noise(actions.shape, actions.device)
         noise = self.model._zero_structured_discrete_channels(noise)
         time = self.model.sample_time(actions.shape[0], actions.device)
@@ -3149,6 +3317,9 @@ class PI05Policy(PreTrainedPolicy):
             state_memory_mask=state_memory_mask,
             action_history_mask=action_history_mask,
             return_action_features=self.config.discrete_action_training_mode == "structured_temporal" or self.config.action_predict_reset_preset,
+            state_time_offsets=(
+                batch[STATE_TIMES][:, -state_window_num_frames:] if STATE_TIMES in batch else None
+            ),
         )
         if self.config.discrete_action_training_mode == "structured_temporal" or self.config.action_predict_reset_preset:
             losses, action_features = model_output
@@ -3288,7 +3459,7 @@ class PI05Policy(PreTrainedPolicy):
             )
         if self.config.state_action_encoding == "continuous":
             modules_to_save.append("model.state_memory_proj")
-        if self.config.action_history_enabled:
+        if command_memory_enabled(self.config):
             modules_to_save.append("model.action_memory_proj")
         peft_targets = {
             "target_modules": target_modules,

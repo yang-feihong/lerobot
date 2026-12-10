@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -29,6 +30,7 @@ from lerobot.data_domains import (
     validate_domain_weights,
     validate_instruction_domain_weights,
 )
+from lerobot.semantic_tasks import compile_task_preset, namespace_semantic_payload, validate_task_matrix
 
 
 def _load_json(path: Path) -> dict[str, Any]:
@@ -57,11 +59,12 @@ def _validate_relation(state: str, intent: str, relation: Any) -> None:
 def _validate_semantic_definition(name: str, definition: Any) -> None:
     if not isinstance(definition, dict):
         raise ValueError(f"{name} must be an object")
-    if set(definition) - {"domain_weights"} != {"state_weights", "state_instruction_matrix"}:
+    if set(definition) - {"domain_weights", "task_namespaces"} != {"state_weights", "state_instruction_matrix"}:
         raise ValueError(f"{name} requires state_weights and state_instruction_matrix")
     weights = definition["state_weights"]
     _validate_domain_weights(definition.get("domain_weights", {}))
     matrix = definition["state_instruction_matrix"]
+    validate_task_matrix(definition.get("task_namespaces", []), matrix)
     if not isinstance(weights, dict) or not weights:
         raise ValueError(f"{name} requires explicit state_weights")
     if not isinstance(matrix, dict) or not matrix:
@@ -69,7 +72,8 @@ def _validate_semantic_definition(name: str, definition: Any) -> None:
     if set(weights) != set(matrix):
         raise ValueError(f"{name} state weights and matrix rows must exactly match")
     if any(
-        not isinstance(state, str) or not state or not isinstance(weight, (int, float)) or weight <= 0
+        not isinstance(state, str) or not state or type(weight) not in (int, float)
+        or not math.isfinite(weight) or weight <= 0
         for state, weight in weights.items()
     ):
         raise ValueError(f"{name} has invalid state_weights")
@@ -136,7 +140,15 @@ def load_plan(presets_path: Path, jobs_path: Path) -> dict[str, Any]:
     for preset_name, preset in presets.items():
         if not isinstance(preset_name, str) or not preset_name:
             raise ValueError("training preset names and definitions must be non-empty")
-        _validate_semantic_definition(f"training preset {preset_name!r}", preset)
+        if "task_groups" not in preset:
+            _validate_semantic_definition(f"training preset {preset_name!r}", preset)
+        elif set(preset) != {"task_groups"}:
+            raise ValueError("Task-balanced presets require only task_groups")
+    original_presets = dict(presets)
+    for preset_name, preset in original_presets.items():
+        if "task_groups" in preset:
+            presets[preset_name] = compile_task_preset(preset["task_groups"], original_presets)
+            _validate_semantic_definition(f"training preset {preset_name!r}", presets[preset_name])
 
     jobs_payload = _load_json(jobs_path)
     if jobs_payload.get("format") != JOBS_FORMAT or jobs_payload.get("version") != VERSION:
@@ -153,10 +165,12 @@ def load_plan(presets_path: Path, jobs_path: Path) -> dict[str, Any]:
             raise ValueError("Choose exactly one data_recipe (or legacy dataset_family alias)")
         common = {"data_recipe" if "data_recipe" in task else "dataset_family", "resources"}
         optional = {
+            "task_source_groups",
             "domain_weights",
             "instruction_domain_weights",
             "dataset_artifact_id",
             "model_init_checkpoint",
+            "initialization_stats_path",
             "reset_preset_sidecar",
             "reset_preset_unknown_target_policy",
             "train_steps",
@@ -180,7 +194,7 @@ def load_plan(presets_path: Path, jobs_path: Path) -> dict[str, Any]:
             raise ValueError("Invalid reset_preset_unknown_target_policy")
         if "dataset_artifact_id" in task and not re.fullmatch(r"[0-9a-f]{64}", task["dataset_artifact_id"]):
             raise ValueError("dataset_artifact_id must be an explicit SHA256 release identity")
-        for path_field in ("model_init_checkpoint", "reset_preset_sidecar"):
+        for path_field in ("model_init_checkpoint", "reset_preset_sidecar", "initialization_stats_path"):
             if path_field in task and not Path(task[path_field]).is_absolute():
                 raise ValueError(f"{path_field} must be an explicit absolute container path")
         if not isinstance(recipe,str) or not re.fullmatch(r"[A-Za-z0-9_-]+",recipe):
@@ -226,6 +240,8 @@ def load_plan(presets_path: Path, jobs_path: Path) -> dict[str, Any]:
             )
     payload = {"training_presets": presets, "tasks": tasks, "training_profile": profile}
     for task_id in tasks:
+        validate_task_matrix(task_namespaces(payload, task_id), selected_matrix(payload, task_id),
+                             task_source_groups(payload, task_id))
         instruction_domain_weights(payload, task_id)
     return payload
 
@@ -266,6 +282,16 @@ def state_weights(payload: dict[str, Any], task_id: str) -> dict[str, float]:
     return task["state_weights"]
 
 
+def task_namespaces(payload, task_id):
+    task = resolve_task(payload, task_id)
+    definition = payload["training_presets"][task["training_preset"]] if "training_preset" in task else task
+    return definition.get("task_namespaces", [])
+
+
+def task_source_groups(payload, task_id):
+    return resolve_task(payload, task_id).get("task_source_groups", {})
+
+
 def domain_weights(payload: dict[str, Any], task_id: str) -> dict[str, float] | None:
     task = resolve_task(payload, task_id)
     preset = payload.get("training_presets", {}).get(task.get("training_preset"), {})
@@ -294,6 +320,8 @@ def validate_sidecar(payload: dict[str, Any], task_id: str, sidecar_path: Path) 
     sidecar = _load_json(sidecar_path)
     if sidecar.get("format") != "lerobot.semantic_views" or sidecar.get("version") != 1:
         raise ValueError(f"unsupported semantic-view sidecar: {sidecar_path}")
+    sidecar = namespace_semantic_payload(sidecar, task_namespaces(payload, task_id),
+                                          task_source_groups(payload, task_id))
     provenance = sidecar.get("provenance", {})
     if provenance.get("builder") == "build_goal_conditioned_semantic_views.py":
         if provenance.get("selection_policy") != "available_goals_per_valid_stage":
@@ -462,6 +490,8 @@ def command_resolve(args: argparse.Namespace) -> None:
         "true" if task.get("allow_resume_instruction_extension", False) else "false",
         _compact(domain_weights(payload, args.task_id)),
         _compact(instruction_domain_weights(payload, args.task_id)),
+        _compact(task_namespaces(payload, args.task_id)),
+        _compact(task_source_groups(payload, args.task_id)),
     )
     print("\n".join(values))
 
@@ -488,6 +518,8 @@ def command_describe(args: argparse.Namespace) -> None:
     )
     print(f"enabled_states={_compact(list(weights))}")
     print(f"state_weights={_compact(weights)}")
+    print(f"task_namespaces={_compact(task_namespaces(payload, args.task_id))}")
+    print(f"task_source_groups={_compact(task_source_groups(payload, args.task_id))}")
     print(f"domain_weights={_compact(domain_weights(payload, args.task_id))}")
     print(f"instruction_domain_weights={_compact(instruction_domain_weights(payload, args.task_id))}")
     print(f"semantic_views_file={task.get('semantic_views_file', 'semantic_views.json')}")

@@ -4,10 +4,11 @@
 维护在 `training_plan/artifacts.lock`，数据身份由发布物自身的 READY 凭据锁定。入口不读取隐藏的机器默认值，也不依赖
 远程工作区的未提交修改。
 
-后续新训练默认开启历史指令，以最后有效历史 EE 指令作为 delta 基准，
-`EE_SUPERVISION_SOURCE=recorded_action` 同时为未来监督与历史 EE 输入选择
+后续新训练默认仅输入 EE 基准，不输入完整历史指令；前一个控制步 active 时用该 EE 指令，
+首帧、inactive/reset 或记录缺失时用当前实测 EE 作为 delta 基准，
+`EE_SUPERVISION_SOURCE=recorded_action` 同时为未来监督与 active EE 基准选择
 存储的 `action[5:14]`。旧 checkpoint 缺少该字段时仍按历史 `control_action`
-解释，普通 resume 不受新训练默认值影响。
+解释，不隐式改变监督源。1130 起的旧完整历史模型须显式迁移，不能普通续训或直接推理。
 
 ## 数据配方与不可变发布
 
@@ -42,6 +43,51 @@ training 目录时不自动迁移，也不修改 checkpoint；应保留历史代
 以下历史实验的路径、专用 sidecar 和数据数目仅为当时记录，不是现行准备步骤。
 
 ## 稳定训练/验证划分（recording_hash_v1）
+
+### 四类任务联合训练（保留全部单任务、单阶段入口）
+
+新预设 `four_task_balanced` 通过 `task_groups` 引用已有预设，不复制监督矩阵：
+
+| 任务身份 | 引用预设 | 任务占比 | 内部组合数 | 单组合全局占比 |
+|---|---|---:|---:|---:|
+| `push_door` | `three_stage_plus_full` | 25% | 6 | 1/24 |
+| `pull_door` | `pull_joint` | 25% | 3 | 1/12 |
+| `bin_grasp` | `grasp` | 25% | 1 | 1/4 |
+| `external_grasp` | `external_grasp_joint_plus_full` | 25% | 4 | 1/16 |
+
+采样为任务 → 任务内状态×指令组合 → 仿真/实采 → 可选来源组 → 合法窗口。
+任务内沿用原预设的组合权重；默认组合内自动仿真∶实采=3∶1，单域组合使用可用域。
+显式域配比仍严格要求覆盖，不会跨任务借数据。修改组的 `weight` 可改变任务占比，
+与阶段数、帧数、语言变体数量无关。其实现将每行权重编译为
+`task_weight * state_weight / sum(state_weight * instruction_count)`，复用原采样器，
+因此 sampler 的 seed/epoch/offset 恢复协议不变；并非逐个 microbatch 强制各任务等量。
+
+在独立 jobs 文件的 job 中选择 `"training_preset": "four_task_balanced"`，
+`data_recipe` 指向显式登记的联合配方。配方在数据仓库 `config/pipeline_sources.json`
+登记全部 `components`，并用 `component_tasks` 对每个组件 ID 明确赋值为上述任务身份。
+准备流程复用原组件合并器和视频硬链接；只给新候选 canonical sidecar 的每个 episode
+补充 `task_family`，不改源组件、物理阶段、完成点或语言。任务映射纳入不可变发布身份。
+这一步只是代码支持，新增预设不会自动创建联合数据、改写 READY 或启动远程训练。
+
+运行配置保存 `dataset.semantic_task_namespaces` 及展开后的带任务前缀矩阵和权重；
+加载时将阶段/指令投影为 `task::name`，仅隔离采样和指标身份，不增加网络输入，
+不改写原 canonical sidecar。缺少/未知任务身份、缺少配置组合或训练/验证拆分缺任务均报错。
+普通 resume 不得更换任务身份、矩阵或权重；变更需显式 dataset fork。
+`semantic_view_runtime.json` 记录实际任务概率及每个采样池权重；训练/验证的语义指标及
+物理阶段指标带任务前缀，推门和拉门的同名阶段不会合并统计。联合任务仍继承共享模型默认配置。
+
+所有原有单任务/单阶段 preset、未声明任务命名空间的旧数据和 checkpoint 保持原路径。
+复用已验收但没有 `task_family` 的发布物时，可在 job 显式声明
+`task_source_groups: {任务身份: [来源组, ...]}`；默认关闭，不从目录或阶段名猜测。
+四任务必须全部声明，来源组全局互斥，每个 episode 的全部来源组必须落在同一任务；
+未知组、跨任务组和与已有 `task_family` 冲突均拒绝。只有训练加载时在内存中投影，
+不改写 canonical sidecar、发布凭据或自然语言；映射写入 checkpoint 并锁定普通 resume。
+例如纯实采推门可明确声明 `full_door_episode/independent_handle_press/partially_open_traversal`，
+拉门声明 `pull_door_approach/pull_door_handle/pull_door_traversal`。混合数据若两任务共享
+`simulation_full_episode` 等来源组，此方式不能消除歧义，必须由发布物明确任务身份。
+新建联合配方仍按上述正式数据准备入口声明 `component_tasks`，不为兼容训练重写旧发布物。
+全局 batch 不变时，联合训练 100k 的每任务采样预算约为单任务 100k 的四分之一，
+步数不因选择联合预设而自动扩大。
 
 ### 仿真 / 实采比例（训练配置，不是数据配方）
 
@@ -155,10 +201,30 @@ portable artifact 路径重写保留 JSON key 顺序；模型执行顺序另由�
 指标保存在远端输出目录的 `wandb/offline-run-*` 中，不自动同步云端。
 未配置模式时仍使用 online；直接入口也支持 `--wandb-mode=offline`。
 
+online 模式采用**本地优先、独立进程联网补传**：训练进程只写标准离线 `.wandb` 文件和
+`输出目录/wandb_sync/journal.sqlite3` 持久化事件日志，不执行网络初始化或上传。
+补传进程使用原生 online SDK，保留同一 run ID，代理恢复后自动补传；初始化超时、断网、
+认证失败只影响补传，不会令训练或 checkpoint 恢复退出。队列不因上传失败而删除。
+云端 `_step` 是日志事件游标，图表继续使用 `optimizer_step`、`train/step`、`eval/step`，
+不能用 `_step` 推断训练步数。独立 CPU 补传容器由正式编排入口启动，不占 GPU；
+训练容器退出后仍可处理积压记录。直接调用训练脚本时也启动进程内生命周期之外的
+子进程补传，但容器整体停止后需要独立补传容器继续运行，或下次 resume 自动读取队列。
+可手动补传某个新格式 run：
+`python -m lerobot.common.wandb_sync 输出目录/wandb_sync`。
+旧 SDK 的归档 `.wandb` 不会自动变成新队列：须显式导入缺失区间，例如
+`python -m lerobot.common.wandb_sync --import-native 输出目录/wandb_sync 旧run/run-ID.wandb 34550 42269`。
+范围是 `(34550,42269]`，按原 `optimizer_step` 筛选；只导入原始 history 数值和时间，
+不回放旧 config、summary、退出标记，也不使用旧内部 `_step` 覆盖新队列游标。
+文件必须来自已退出、冻结的旧进程；校验 run ID，并按文件 SHA/记录序号幂等导入。
+导入后仍须通过云端 history 核对实际训练/验证步数覆盖，不能仅凭命令退出成功判定补齐。
+`last_verified_upload` 仅在结束会话并向云端核对日志游标后写入；本地队列保留作为证据。
+同一 run 的队列只允许在同一训练主机内并发访问；迁移机器前应停止旧补传进程，
+先补完旧记录或连同队列整体迁移，不能让两台机器同时向同一 run ID 追加日志。
+
 正式 `start/resume/fork` 在创建训练容器前自动调用 `wandb_proxy.py`，检查本地代理，
 建立本地 systemd 用户服务维护的 SSH 反向隧道，并实测远程 W&B API 与对象存储
 `storage.googleapis.com`（匿名根路径通常返回 400）；不能只因 API 可达就判定文件上传可用。
-失败则不启动训练。
+网络检查失败只警告，训练继续本地记录；显式 `proxy-up NODE` 仍严格返回探测结果。
 `.env` 中 `CLUSTER_WANDB_PROXY_ENABLED=true` 启用，`CLUSTER_WANDB_PROXY_LOCAL_PORT=18000`
 是本地 HTTP CONNECT 代理，`CLUSTER_WANDB_PROXY_REMOTE_PORT=18001` 是每台远程的 loopback 监听端口。
 容器使用 host 网络并注入大小写 HTTP(S)_PROXY，localhost 绕过代理；HF 仍保持离线。
@@ -241,12 +307,14 @@ reset selector 保持新初始化，不可静默丢失旧权重。普通 `fork-t
 本轮源码快照与传输、预检、验收记录存于
 `MEM_videos/workspace/codex_scratch/external_raw_3way_20261108.rglx38/`。
 三份 `src` 内容哈希相同；差异只来自 `.env` 的历史输入开关和 EE delta 基准。
-关闭历史输入时禁止 previous_command；有历史时指令基准取模型可见窗口内最近的有效 EE 指令，
-整段窗口均无有效指令时回退到当前实测 EE，不使用未来标签或窗口外缓存。
+以上为 1108 冻结实验的 legacy 协议：关闭其历史通道时禁止 previous_command；
+有历史时取窗口内最近的有效 EE 指令，均不可用时回退到实测 EE。
+这不是当前新训练的默认协议：新模式关闭完整历史指令，独立保留单个 EE 基准 token，
+严格只取前一控制步 active 指令，否则用实测 EE，不回溯更早指令。
 
 EE 来源由一个配置同时控制动作监督与历史动作输入（包括对应的归一化统计）：
-`EE_SUPERVISION_SOURCE=control_action`（默认）选择存储的 `action[16:25]`；
-`EE_SUPERVISION_SOURCE=recorded_action` 选择存储的 `action[5:14]`。
+`EE_SUPERVISION_SOURCE=control_action` 选择存储的 `action[16:25]`；
+`EE_SUPERVISION_SOURCE=recorded_action`（当前默认）选择存储的 `action[5:14]`。
 
 已有 checkpoint 切换 EE 监督来源必须使用显式 `fork-task`，设置
 `EE_SUPERVISION_SOURCE` 后会通过新 run、更新数据及更新训练目标三个条件验收，
@@ -267,60 +335,37 @@ EE 来源由一个配置同时控制动作监督与历史动作输入（包括�
 
 精确动作统计仅由主进程执行。该 CPU 预处理使用独立的 Gloo 同步组（最长 6 小时），
 不让其他 rank 在训练 NCCL barrier 中空等并触发 watchdog；训练 collective 原有超时保持不变。
-主进程失败会通知其他 rank，不能继续读取不存在的统计文件。日志按 episode 进度及精确分位数
-完成情况输出；本机制不改变统计样本、数值算法或普通 resume 的统计一致性检查。
+主进程失败会通知其他 rank，不能继续读取不存在的统计文件。日志按 episode 和列级归约进度输出。
+每批列值独立连续存储，归约逐列合并并释放分块；只有一列归约副本驻留，精确分位数在该独立
+副本上原地分区，不同时保存全部列的归约副本。保留原标量分位数插值及 mean/std 算法，
+不改变统计样本、数值结果、训练默认值或普通 resume 的统计一致性检查。
 新增的预处理运行模块已显式纳入源码快照清单（不依赖本地未跟踪文件），远程 dry-run
 还会先导入实际快照中的训练模块，避免本地测试通过而部署漏文件后才在模型加载末尾失败。
+新训练若已完整完成统计、但在后续初始化失败，可在 job 中显式配置绝对路径
+`initialization_stats_path`（直调入口为 `--initialization-stats-path`）。统计文件旁须保留当次
+原始启动配置 `initialization_config.json`；不可变发布身份、划分 seed、任务来源映射、采样配置、
+监督 schema 和数值完整性全部一致才复用。它不恢复模型、优化器、步数或 W&B run；
+普通 checkpoint resume 仍只使用自己的统计，不依赖该初始化缓存路径。
+PI0.5 处理器从基座包加载时，已声明的 tokenizer artifact 默认覆盖包内的旧机器绝对路径，
+通过同一 artifact registry 解析；显式 tokenizer override 保留，不改写只读基座文件。
 
-固定基准 EE delta 支持 `EE_DELTA_REFERENCE=current_state|previous_command`，后续所有任务、
-所有数据集的新训练统一默认 `previous_command`，并默认启用历史指令输入。
-显式设为 `current_state` 可使用原实测 EE 基准。使用 `previous_command` 时，必须同时设置
-`Z1_ACTION_REPRESENTATION=ee_state_delta`、`ACTION_HISTORY_ENABLED=true`，且历史字段包含完整 EE 9D；
-否则配置/启动直接报错。直接脚本参数为 `--ee-delta-reference=previous_command`，
-policy CLI 为 `--policy.ee_delta_reference=previous_command`。
-此模式用输入历史窗口中最近一条有效 EE 指令，作为整个未来块共同的绝对姿态基准，
-不是上次推理输出的 50 帧，也不是旧 `ee_delta` 的逐帧累加；默认历史间隔 40ms，
-因此所选指令不一定等于 50Hz 控制器上一拍。基准来源跟随 `EE_SUPERVISION_SOURCE`。
-行 padding 以及 inactive/reset 的 EE feature mask 共同决定有效性；末槽无效时向前选取
-可见窗口内最近的有效指令。只有整段窗口均无有效 EE 指令时，训练与部署才回退到当前
-实测 EE；不使用被遮住的目标、未来标签或窗口外目标。暂停增强后的历史也使用同一规则。
-动作统计按同一窗口/来源计算，锁定参考选择规则、窗口长度及采样间隔。
-新规则的训练统计需重新计算，不能复用末槽规则的旧统计；现有权重及其归一化器不自动改写。
-checkpoint 保存该配置，SYNC 自动按对应基准解码；RTC 还会将旧前缀的绝对目标
-重新表达为本次基准下的 delta，避免换基准造成轨迹跳变。现有模型和普通 resume 不切换基准。
+固定基准 EE delta 的新默认协议见下文“EE 基准输入协议（2026-12-09）”。
+`EE_DELTA_REFERENCE=previous_command` 保留字段名，但新协议只读取前一个控制步的
+active EE，否则使用当前状态；不搜索更早命令，不构造 inactive 历史 token。
+`ACTION_HISTORY_FEATURE_NAMES`/`MAX_ACTION_HISTORY_DIM` 保留原投影布局，
+EE 之外全部归一化后置零。旧 1106/1108 才使用完整多帧历史兼容路径，
+其 `legacy_control_v0`/`active_only_v1` 等字段按原 checkpoint 解释。
+SYNC 按同一基准解码；RTC 将旧前缀绝对目标重表达为本次基准下的 delta。
+数据、任务/complete 监督、EE 监督源和工具轴均不因输入迁移改变。
 
-历史动作输入在新训练中默认开启（`ACTION_HISTORY_ENABLED=true`），
-并使用 `EE_DELTA_REFERENCE=previous_command`；统一编排和直接训练脚本的默认值一致。
-直接脚本同时默认连续状态历史及 `ee_state_delta`，保证默认组合可用。
-普通 resume 始终继承 checkpoint，不在恢复时增删模型结构或切换基准；
-底层 `PI05Config` 的缺字段兼容值及历史 profile 参考契约保持不变，避免误读旧模型。
-如需无历史指令的对照实验，须显式同时设置 `ACTION_HISTORY_ENABLED=false`、
-`EE_DELTA_REFERENCE=current_state`（直接脚本使用对应的两个 kebab-case 参数）。
-本次只调整历史输入及 delta 基准，不更改 EE 监督来源、采样组合或暂停增强（默认仍为 0）。
-20261106 wholebodyF 的 `external_grasp_history_50k_jobs.json` 已用独立代码快照开启历史输入，
-暂停增强为 0；该轮任务的配置快照不受后续新训练默认值调整影响。
-该 F 任务沿用 20261105 外部抓取任务的同一数据 artifact、四组合、八卡及
-50k 目标，从基座 0 步新训，不加载上一轮权重或训练状态；旧任务计划仍保留。
-`ACTION_HISTORY_FEATURE_NAMES` 可指定 JSON 字符串数组，默认 `null` 表示标准已执行命令：
-按顺序为底盘速度 3D、inactive/reset 模式 2D、控制目标 EE 9D、夹爪命令 1D、
-reset 最终关节目标 6D，共 21D；reset 六维具名为 `arm_reset_joint_target_1..6`。
-历史 checkpoint 已保存的显式字段列表继续沿用（包括旧的 13D/15D 列表），不静默迁移；
-切换字段属于新输入契约，不能按普通 resume 或热切换处理。不包含生成的 complete/blocked 标签，
-也不随输出通道开关变化。EE 按字段名读取 `control_*`，统计量使用同一映射；不靠 16/25 维猜测。
-新默认历史采用 `mode_reset_target_v2`：只有主动 Cartesian EE 控制（inactive=0 且 reset=0）
-时使用 EE 目标；保持/reset 的九维 EE 历史在归一化后 mask 成零，模式、底盘/夹爪仍保留。
-reset 六维仅在 reset 时有效：训练按历史采样帧读取已审计 `reset_presets.json`，
-将对应 preset 映射为该发布物/catalog 的六关节目标；已审计未知目标仅屏蔽六维，
-未审计漏标仍报错，不默认 middle。历史目标在暂停增强前绑定，随后与指令一起移动；
-不含当前/未来帧的 preset。部署读取执行端下发/采用的最终目标，不取预测的未来类别序列。
-模式固定归一化到 [-1,1]，reset 关节目标固定以 [-pi,pi] 作为归一化边界，不依赖输出维数。
-这是“不提供该模式下的 EE 指令”，不是实际反馈或零位置目标；保持与 reset 由显式模式区分。
-已保存的显式字段列表若缺语义版本，按 `legacy_control_v0` 保留旧行为。新自定义字段列表可显式
-设置 `ACTION_HISTORY_EE_SEMANTICS=mode_reset_target_v2`；已有 `active_only_v1` 保留其原行为。
-该语义版本随 checkpoint/input-spec 固化，
-普通 resume 不切换；已有历史权重禁止用同形状掩盖语义变化。未来动作监督不受此 mask 影响。
-`MAX_ACTION_HISTORY_DIM`（默认 32）是独立输入投影容量，不使用输出的 `max_action_dim`。
-12 帧历史（默认）与 state 共享 25Hz 时钟，仅覆盖当前之前；语义 complete/hold 仅修改未来监督。
+新训练默认 `state_history_augmentation=true`：状态独立随机采样并随机保留最近连续 1～13 帧，
+当前状态永远保留。默认标称间隔 0.04 秒，每窗间隔偏差标准差为 0.01 秒，
+逐间隔抖动标准差为 0.005 秒，间隔范围 0.02～0.08 秒，按数据 FPS 量化。
+时间编码使用实际抽样秒数，不再将随机间隔伪装成固定间隔；验证/部署使用标称固定间隔。
+这不会改变基准指令或未来动作监督。默认暂停增强仍为 0；固定时钟暂停增强不能与随机状态时钟同时开启。
+已有训练切换该增强时，显式使用 `--resume-checkpoint=... --state-history-augmentation=true`。
+不新建 run、不修改原 checkpoint，继续恢复模型/optimizer/scheduler/RNG、原步数及 W&B run；
+该参数只放行状态历史训练增强描述的变化，其余部署契约仍严格校验。普通 resume 不传此参数则继承原配置。
 `IMAGE_FRAME_MASK_PROBABILITY` 默认 `0`（完全关闭），范围 `[0,1]`。
 训练中每个样本、每个有效图像历史时刻，以该概率均匀选择一路有效相机，
 把整张图替换为逐像素独立均匀噪声（原始 RGB 等价范围 `[0,1]`）。
@@ -714,6 +759,12 @@ bash training_plan/cluster.sh status
 `resume-dry-run-plan` 还会逐项读取真实的最新完整 checkpoint，验证优化器状态、原
 W&B `run_id`、`resume="must"` 参数，以及续训时不会被入口默认值改写训练总步数。
 
+普通 resume（包括仅另起 run 名称）在锁定同一 `release_history/<recipe>/<64位内容ID>`
+时复用 checkpoint 自带的动作归一化统计，不重新遍历全部动作窗口。复用前仍校验发布路径、
+语义文件哈希、录制选择/训练验证拆分、采样条件、EE 安装与工具轴元数据、完整动作 schema、
+统计维数/有限值/分位数顺序及计数；不一致即报错。新训练、显式更新数据/监督及历史可变
+目录仍重新测量，不能把这个优化用于绕过数据或监督迁移校验。
+
 ## CUDA 故障自动恢复
 
 正式前台容器入口（`LEROBOT_TRAIN_FOREGROUND=true`）默认启用进程级恢复，
@@ -728,6 +779,19 @@ OOM、配置/数据错误、普通 NCCL timeout 不在自动恢复白名单中�
 才使用上述连续无进展重试预算（默认 3 次）；提交更新的完整 checkpoint 后预算重置。
 日志步数上涨但尚未保存完整 checkpoint 不算持久化进展；恢复点倒退时停止并保留现场。
 旧 worker 组无法清理时拒绝并行启动。
+分布式 CLI 的未捕获异常先完整打印 traceback，再由失败 rank 立即以非零码退出，
+交给 launcher 终止同组 worker；不进入可能等待其他 rank 的 Python/NCCL 退出清理。
+正常结束、单进程异常及人工中断保持原退出语义；这不把数据错误加入自动重试白名单，
+也不绕过异常或写入成功 checkpoint。已提交 checkpoint 与本地 SQLite 日志保留。
+
+CUDA 训练/验证的 DataLoader 使用 `spawn`，不在初始化 CUDA 后 `fork` 继承驱动句柄及
+W&B writer 锁；CPU 训练和零 worker 保持原行为。每个 rank 的
+`failure_diagnostics/rankN/` 循环保留最近 8 个批次的 episode/frame、状态/指令 padding、
+图像/状态/基准指令有效窗口、计算阶段及 CPU/CUDA RNG；不保存图像或模型副本。
+未捕获异常保存 `failure.json` 完整 traceback，独立 CPU 子进程采集 `nvidia-smi.txt`
+和 `driver_query.json`（查询限时 10 秒，不阻塞失败 rank 或恢复器）。诊断写盘失败不覆盖
+原始异常；即使日志管道已关闭，失败 rank 也非零退出。手工设备映射的容器需提供匹配
+宿主驱动的 `nvidia-smi` 及 NVML 库；缺失/超时会明确记录，不作为硬件根因的证明。
 
 恢复只读取本 run 的 `checkpoints/last` 提交点，忽略更新的未提交目录；该提交点若已损坏，
 就停止并保留现场，不静默回退到更早目录，以免旧状态与新目录混杂、影响后续滚动清理。
@@ -739,6 +803,8 @@ OOM、配置/数据错误、普通 NCCL timeout 不在自动恢复白名单中�
 
 恢复器位于 CUDA 进程之外，使用同一代码快照、优化器、scheduler、RNG 和 W&B run ID；
 `cuda_recovery_events.jsonl` 保存失败日志路径、恢复点和次数。单 run 有排他锁，防止重复恢复器。
+排他锁位于输出根目录的 `.<run名>.cuda_recovery.lock`；监督器不提前创建新 run 目录，
+避免与新训练的输出防覆盖检查冲突。已有训练输出仍须显式 resume，不绕过防覆盖检查。
 历史源码快照和已经运行的进程不会被本地代码修改自动替换，需在其下一次启动时接入。
 GPU 致命错误若发生在 checkpoint 保存中会直接上抛，交给进程级恢复，不进入写盘重试循环。
 
@@ -824,3 +890,72 @@ bash training_plan/cluster.sh archive-f-checkpoints
 公共机器人服务始终输入输出 physical，服务按模型 metadata 决定是否补偿；
 相对动作须在模型约定中先解码成绝对目标再转换，RTC/历史/anchor 使用相同约定。
 历史发布物补齐全 legacy 元信息不改变原发布身份或 checkpoint 的锁定路径。
+
+### EE 差值的回退基线（2026-12-03）
+
+正式新训练默认 `EE_REFERENCE_FALLBACK=supervision_mount_v1`（直接入口参数
+`--ee-reference-fallback=supervision_mount_v1`）。Python 直接构建配置须显式设置
+`policy.ee_reference_fallback`；该字段的类默认值保留旧 checkpoint 兼容含义，不能当作新训练默认。
+
+有有效的模型可见历史 EE 指令时，仍使用最后一条有效指令，历史与未来监督来自同一来源。
+没有有效历史时（启动、inactive/reset 后等），按监督来源选择同一安装位置约定：
+
+| 监督来源 | 回退基线 |
+| --- | --- |
+| `recorded_action` 原始 EE 指令 | 将保存的实测 EE 位姿换算到该录制的采集 IK 安装位置 |
+| `control_action` 关节指令 FK | 保存的实测 EE 位姿，沿用同一 derived/FK 安装位置 |
+
+原始监督分支只平移回退参考：`state.xyz + Ry(pitch) Rx(roll) (collection_mount − derived_mount)`。
+旋转、实际状态输入、原始监督列和有效历史指令均不改写；不是给轨迹强制归零。
+安装位置取 `meta/arm_mounts.json`，按原始录制身份与 conversion manifest 严格对照，
+不根据文件日期猜，也不对所有来源硬加6cm。缺失/矛盾元数据直接报错，不启动训练。
+辅助 mount delta 只用于预处理，消费后移除，不增加网络输入维度。
+
+训练/验证读取、精确 transformed-action 统计及正式开环评测使用相同变换。
+统计量保存回退版本与安装侧车 SHA256，拒绝旧统计量混用；checkpoint config、processor、
+deployment metadata 同时保存契约。开环图使用预处理实际选中的参考点解码，
+`current_ee_anchor` 兼容字段名现在表示真实选定参考，不一定是实测状态。
+有 reset 目标历史的评测从被测数据集的审计侧车附加输入，必要时显式传
+`--reset-preset-sidecar=/path/to/reset_presets.json`，必须通过数据哈希校验。
+
+部署的反馈、执行指令历史和输出目标均使用**当前控制器**的 physical 位置约定；
+该分支的 collection/live 与 derived/live 相同，安装偏移为0。不得把历史录制的旧安装平移
+套到实机包上。RTC 沿用真实 anchor 重锚，工具轴 legacy/physical 适配仍独立执行。
+
+旧 checkpoint 缺字段按 `physical_state_v0` 原样解释，普通 resume 继承原契约，
+不套新训练默认；不允许通过改 config 或混用统计量伪装成已修复模型。
+权重初始化也校验此身份。采用修正监督需新训练或显式升级续训，并重新生成统计量；
+只更新服务代码不能消除旧权重已学到的偏差，不改原数据或旧 checkpoint。
+
+从旧模型继续训练时，须显式设置 `--ee-reference-fallback=supervision_mount_v1`、
+`--resume-new-run-name=<新run>`、`--resume-with-updated-dataset=true` 和
+`--resume-with-updated-training-objective=true`。该入口仅放行 v0→v1，保留模型、
+optimizer、scheduler、RNG 和原训练步数；重测统计量并建立新的 W&B run，不覆盖原 run。
+数据可保持原发布物不变；dataset 更新开关在此用于显式重建数据派生统计量。
+其他 I/O、监督来源、历史输入或工具轴同时变化仍拒绝。普通 resume 不传该显式升级参数。
+# EE 基准输入协议（2026-12-09）
+
+新训练正式入口默认 `ee_reference_input_mode=ee_reference_only_v1`，
+`action_history_enabled=false`。保留原 32D command projection 和 EE 9D 的原槽位、
+编码与归一化；非 EE 通道在归一化后置零。仅输入一个有效 EE 基准 token，
+不再输入底盘、夹爪、模式或 reset 目标等历史指令上下文。
+
+基准仅取前一个模型控制步的 active EE 指令；该步 inactive/reset/无有效记录时，
+用当前实测 EE。不得跨过 inactive 去搜索更早 active 指令。原始 action 监督下，
+训练 fallback 沿用 recording-keyed 安装约定换算；在线部署沿用实时物理控制坐标。
+输入基准、delta 编码和输出还原使用同一基准；状态历史随机采样仍独立保留。
+
+旧 1106 和两项 1108 历史模型按冻结内容身份保留原 12 帧完整指令及时间编码；
+无历史模型不受影响。1130 起旧 full-command checkpoint 不能直接推理。
+显式迁移入口如下，原 checkpoint 不改写，复用模型/优化器/调度器/RNG 和 step，
+重新测量新 delta 监督统计，并保留原 EE 输入归一化：
+
+```bash
+bash train_vla_pi05.sh --resume-checkpoint=/path/to/checkpoints/063000 \
+  --resume-ee-reference-only=true --resume-new-run-name=bin_ee_reference_only_100k \
+  --steps=100000 --gpu-id=0,1,2,3
+```
+
+迁移不需要 `--resume-with-updated-dataset`。新 checkpoint 保存迁移来源记录，
+但迁移标志被消费，后续自动恢复使用普通 resume。新保存的模型可按新协议推理；
+仅改旧配置/metadata 标签而未更新统计及处理器的模型会被拒绝。

@@ -16,6 +16,7 @@ def engine():
     value._mailbox = None
     value._mailbox_version = 0
     value.stop_on_model_task_complete = False
+    value._result_pipeline = SimpleNamespace(reset=lambda:None)
     value._input_pipeline = SimpleNamespace(reset=lambda:None,submit=lambda packet:None)
     value.recorder = SimpleNamespace(action=lambda _: None,observation=lambda _:None)
     return value
