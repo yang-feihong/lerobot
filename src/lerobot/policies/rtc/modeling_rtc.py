@@ -192,7 +192,9 @@ class RTCProcessor:
 
         # If the previous action chunk is to short then it doesn't make sense to use long execution horizon
         # because there is nothing to merge
-        if execution_horizon > prev_chunk_left_over.shape[1]:
+        if isinstance(execution_horizon, Tensor):
+            execution_horizon = execution_horizon.clamp(max=prev_chunk_left_over.shape[1])
+        elif execution_horizon > prev_chunk_left_over.shape[1]:
             execution_horizon = prev_chunk_left_over.shape[1]
 
         batch_size = x_t.shape[0]
@@ -208,12 +210,10 @@ class RTCProcessor:
             "The padded previous chunk must be the same size as the input tensor"
         )
 
-        weights = (
-            self.get_prefix_weights(inference_delay, execution_horizon, action_chunk_size)
-            .to(x_t.device)
-            .unsqueeze(0)
-            .unsqueeze(-1)
-        )
+        weights = self.get_prefix_weights(inference_delay, execution_horizon, action_chunk_size).to(x_t.device)
+        if weights.ndim == 1:
+            weights = weights.unsqueeze(0)
+        weights = weights.unsqueeze(-1)
 
         # ``v_t`` is intentionally evaluated from detached ``x_t`` in the
         # original implementation, so the VJP below is exactly the identity:
@@ -256,6 +256,28 @@ class RTCProcessor:
         return result
 
     def get_prefix_weights(self, start, end, total):
+        if isinstance(start, Tensor) or isinstance(end, Tensor):
+            # Per-environment RTC lengths. A first/reset row has end=0 and
+            # receives exactly zero guidance, even beside an active prefix.
+            device = start.device if isinstance(start, Tensor) else end.device
+            start, end = torch.broadcast_tensors(torch.as_tensor(start, device=device),
+                                                torch.as_tensor(end, device=device))
+            if start.ndim != 1:
+                raise ValueError('RTC lengths must be scalar or batch vectors')
+            start = torch.minimum(start, end)[:, None]
+            end = end[:, None]
+            index = torch.arange(total, device=device)[None, :]
+            schedule = self.rtc_config.prefix_attention_schedule
+            if schedule == RTCAttentionSchedule.ZEROS:
+                return (index < start).float()
+            if schedule == RTCAttentionSchedule.ONES:
+                return (index < end).float()
+            weights = ((end-index).float() / (end-start+1).clamp(min=1)).clamp(0, 1)
+            if schedule == RTCAttentionSchedule.EXP:
+                weights = weights * torch.expm1(weights).div(math.e - 1)
+            elif schedule != RTCAttentionSchedule.LINEAR:
+                raise ValueError('Unsupported RTC attention schedule')
+            return weights
         start = min(start, end)
 
         if self.rtc_config.prefix_attention_schedule == RTCAttentionSchedule.ZEROS:

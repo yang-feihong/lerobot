@@ -1651,6 +1651,11 @@ class AsyncRTCPolicy:
         self._last_error_traceback: str | None = None
         self._inference_count = 0
         self._warmup_inferences = int(args.warmup_inferences)
+        self.supports_batch_sessions = policy_loader is None
+        self._batch_executor = None
+        self._session_children = set()
+        self._session_lock = Lock()
+        self._session_accepting = True
         b2_rtc_reanchor, ee_rtc_reanchor, _, _ = self._rtc_reanchor_status
         if self.b2_action_representation == "pose_delta" and not b2_rtc_reanchor:
             LOG.warning(
@@ -1732,6 +1737,76 @@ class AsyncRTCPolicy:
             warmup_inferences=self._warmup_inferences,
         )
 
+    def fork_session(self):
+        """Private runtime context, shared immutable weights and processor lanes.
+
+        No checkpoint load, model.reset(), model action queue, or weight copy.
+        Mutable histories/admission/results/epochs all belong to the child.
+        """
+        if not self.supports_batch_sessions:
+            raise ValueError('This inference backend supports single sessions only')
+        from lerobot.scripts.batch_inference import BatchInference
+        with self._session_lock:
+            if self._stop.is_set() or not self._session_accepting:
+                raise InferenceBusyError('Model worker stopped')
+            if self._batch_executor is None:
+                self._batch_executor = BatchInference(self, external_worker=True)
+            child = copy(self)
+            child._batch_parent = self
+            child._batch_executor = self._batch_executor
+            child._session_children = set()
+            child._session_lock = Lock()
+            child.rtc_config = copy(self.rtc_config)
+            child.recorder = AsyncRecorder(RolloutRecorder(''))
+            child._image_inputs = (
+                ImageTensorCache(self.camera_keys, self.mem_image_num_frames,
+                    tuple(self.policy.config.image_resolution), torch.device('cpu'),
+                    partial(_decode_jpeg_window, writable=False), resize_with_pad_torch)
+                if self._image_inputs is not None else None)
+            child._mailbox_condition = Condition()
+            child._last_predicted_sequence = None
+            child.model_admission = None
+            child._model_lock = Lock()
+            # Preparation/postprocess processors carry source-bound captures:
+            # serialize these short lanes, but never serialize model admission.
+            child._input_pipeline = LatestReadyInput(child._prepare_input, refresh=child._refresh_input)
+            child._result_pipeline = ResultSlots(child._finish_prediction, child._publish_finished,
+                capacity=2, on_error=child._result_failed)
+            child._request_gate = Lock()
+            child._mailbox = None
+            child._mailbox_version = child._last_inferred_version = 0
+            child._records_lock = Condition()
+            child._records = {}
+            child._latest_record = child._generated_reference = None
+            child._next_sequence = 1
+            child._control_epoch = None
+            child._task_complete_latched = False
+            child._stop = Event()
+            child._warmup_requested, child._warmup_finished = Event(), Event()
+            child._warmup_error = None
+            child._worker_cleanup = child._worker_cleanup_error = None
+            child._last_error = child._last_error_traceback = None
+            child._inference_count = 0
+            child._worker = Thread(target=child._run, name='pi05-session', daemon=True)
+            self._session_children.add(child)
+            child.recorder.start()
+            child._result_pipeline.start()
+            child._input_pipeline.start()
+            child._worker.start()
+            return child
+
+    def close_sessions(self):
+        if not hasattr(self, '_session_lock'):
+            return
+        with self._session_lock:
+            self._session_accepting = False
+            children = list(self._session_children)
+        for child in children:
+            child.stop()
+        if self._batch_executor is not None:
+            self._batch_executor.close()
+            self._batch_executor = None
+
     def _reset_runtime_after_model_switch(self) -> None:
         if self.model_admission is not None:
             self.model_admission.close()
@@ -1755,6 +1830,15 @@ class AsyncRTCPolicy:
 
     def hot_swap_checkpoint(self, value: str | Path) -> dict[str, object]:
         """Replace compatible PEFT weights without reconstructing the base model."""
+        self.close_sessions()
+        try:
+            return self._hot_swap_checkpoint(value)
+        finally:
+            if hasattr(self, '_session_lock'):
+                with self._session_lock:
+                    self._session_accepting = not self._stop.is_set()
+
+    def _hot_swap_checkpoint(self, value: str | Path) -> dict[str, object]:
         from lerobot.policies.pi05.base_state_cache import checkpoint_base_identity
 
         if self._hot_swap_signature is None:
@@ -1984,6 +2068,8 @@ class AsyncRTCPolicy:
             self._warmup_finished.set()
 
     def stop(self) -> None:
+        if getattr(self, '_batch_parent', None) is None:
+            self.close_sessions()
         self._stop.set()
         if self.model_admission is not None:
             self.model_admission.close()
@@ -2002,6 +2088,10 @@ class AsyncRTCPolicy:
         cleanup_error = getattr(self, '_worker_cleanup_error', None)
         if cleanup_error is not None:
             raise RuntimeError('Model owner cleanup failed; resources may still be owned') from cleanup_error
+        parent = getattr(self, '_batch_parent', None)
+        if parent is not None:
+            with parent._session_lock:
+                parent._session_children.discard(self)
 
     def submit(self, packet: ObservationPacket, *, enqueue: bool = True, preparation_only: bool = False) -> bool:
         if self._stop.is_set():
@@ -2178,6 +2268,11 @@ class AsyncRTCPolicy:
             "last_error_traceback": self._last_error_traceback,
             "result_pipeline": self._result_pipeline.status(),
             "recording_pipeline": None if self.recorder.worker is None else self.recorder.worker.status(),
+            "batch_inference": (None if getattr(self, '_batch_executor', None) is None else dict(
+                calls=self._batch_executor.calls, rows=self._batch_executor.rows,
+                largest_batch=self._batch_executor.largest_batch,
+                max_batch_size=self._batch_executor.max_batch_size,
+                worker_alive=self._batch_executor.thread.is_alive())),
         }
 
     def set_chunk_scheduling_mode(self, mode: str) -> dict[str, object]:
@@ -2654,7 +2749,10 @@ class AsyncRTCPolicy:
         # Both RTC modes operate without autograd or tensor version counters.
         with torch.inference_mode():
             if raw_output:
-                sampled = self.policy.predict_action_chunk_raw_in_eval(batch, **conditioning)
+                if getattr(self, '_batch_parent', None) is not None:
+                    sampled = self._batch_executor.predict(batch, conditioning, self.chunk_scheduling_mode)
+                else:
+                    sampled = self.policy.predict_action_chunk_raw_in_eval(batch, **conditioning)
                 if isinstance(sampled, tuple):
                     actions, logits = sampled
                     raw_logits = logits
@@ -2901,10 +2999,16 @@ class AsyncRTCPolicy:
                     return
                 continue
             self.recorder.check()
+            batch_executor = getattr(self, '_batch_executor', None)
+            if (getattr(self, '_batch_parent', None) is None and batch_executor is not None
+                    and batch_executor.run_once()):
+                continue
             if not self._result_pipeline.wait_capacity():
                 continue
             admission = self.model_admission
-            prepared = (self._input_pipeline.take() if admission is None else admission.take())
+            prepared = (self._input_pipeline.take(timeout=.003 if batch_executor is not None
+                        and getattr(self, '_batch_parent', None) is None else .25)
+                        if admission is None else admission.take())
             if prepared is None:
                 continue
             credit = None

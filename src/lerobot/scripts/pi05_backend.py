@@ -23,8 +23,9 @@ def prepared_input_identity(selected):
 
 class Pi05Backend:
     def __init__(self, engine: Any, api: Any, *, input_error: Callable[[str], Exception] = ValueError,
-                 admission_factory=None, clock_id=None, clock_format=None):
+                 admission_factory=None, clock_id=None, clock_format=None, owns_engine=False):
         self.engine = engine
+        self.owns_engine = owns_engine
         self.api = api
         self.resources = api.ImageResources()
         self.persistent_http = False
@@ -133,6 +134,10 @@ class Pi05Backend:
         return values
 
     def close(self) -> None:
+        if self.closed:
+            return
         self.closed = True
         if self.admission is not None:
             self.admission.close()
+        if self.owns_engine:
+            self.engine.stop()
