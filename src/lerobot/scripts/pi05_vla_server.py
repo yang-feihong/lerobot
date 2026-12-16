@@ -16,7 +16,7 @@ import time
 import traceback
 from copy import copy
 from contextlib import nullcontext
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from functools import cached_property, lru_cache, partial
 from http import HTTPStatus
@@ -2268,11 +2268,8 @@ class AsyncRTCPolicy:
             "last_error_traceback": self._last_error_traceback,
             "result_pipeline": self._result_pipeline.status(),
             "recording_pipeline": None if self.recorder.worker is None else self.recorder.worker.status(),
-            "batch_inference": (None if getattr(self, '_batch_executor', None) is None else dict(
-                calls=self._batch_executor.calls, rows=self._batch_executor.rows,
-                largest_batch=self._batch_executor.largest_batch,
-                max_batch_size=self._batch_executor.max_batch_size,
-                worker_alive=self._batch_executor.thread.is_alive())),
+            "batch_inference": (None if getattr(self, '_batch_executor', None) is None
+                                else self._batch_executor.status()),
         }
 
     def set_chunk_scheduling_mode(self, mode: str) -> dict[str, object]:
@@ -2750,7 +2747,8 @@ class AsyncRTCPolicy:
         with torch.inference_mode():
             if raw_output:
                 if getattr(self, '_batch_parent', None) is not None:
-                    sampled = self._batch_executor.predict(batch, conditioning, self.chunk_scheduling_mode)
+                    sampled = self._batch_executor.predict(batch, conditioning, self.chunk_scheduling_mode,
+                        cancelled=lambda: self._stop.is_set() or packet.control_epoch != self._control_epoch)
                 else:
                     sampled = self.policy.predict_action_chunk_raw_in_eval(batch, **conditioning)
                 if isinstance(sampled, tuple):
@@ -3015,7 +3013,6 @@ class AsyncRTCPolicy:
             packet, version = prepared.packet, prepared.version
             if self._stop.is_set():
                 return
-            inferred = False
             try:
                 with self._model_lock:
                     # Epoch/reset and output-credit reservation share the
@@ -3034,12 +3031,18 @@ class AsyncRTCPolicy:
                         if credit is None:
                             raise RuntimeError('Output credit disappeared after admission')
                     pending = self._predict_unlocked(packet, prepared)
-                    inferred = True
                 pending['model_released_ns'] = time.monotonic_ns()
                 pending['result_submit_started_ns'] = time.monotonic_ns()
                 self._result_pipeline.submit(credit, pending)
                 self._last_inferred_version = version
-            except Exception as exc:  # keep the server observable, but stop retry storms
+            except CancelledError:
+                if self._stop.is_set():
+                    return
+                # Reset invalidated this queued prediction. The newer epoch's
+                # input remains in its own lane; never retry the stale input.
+                if packet.control_epoch == self._control_epoch:
+                    raise
+            except Exception as exc:
                 self._last_error = f"{type(exc).__name__}: {exc}"
                 self._last_error_traceback = traceback.format_exc()
                 self._last_inferred_version = version
@@ -3054,16 +3057,11 @@ class AsyncRTCPolicy:
                     packet.sim_step,
                     self._last_error_traceback,
                 )
-                if admission is not None and self.model_admission is admission:
-                    self._result_failed(exc)
-                    return
-                if self._stop.wait(0.5):
-                    return
-                # SYNC has acknowledged this request and waits for its result.
-                # A transient preparation/inference failure must not consume
-                # its only input forever. Newer inputs/epochs always win.
-                if not inferred and packet.control_epoch == self._control_epoch:
-                    self._input_pipeline.retry(prepared)
+                # An ACK is not permission to retry a possibly executed model
+                # call indefinitely. Fail this source explicitly on poll; other
+                # sessions keep their independent contexts and queue positions.
+                self._result_failed(exc)
+                return
             finally:
                 if credit is not None:self._result_pipeline.cancel(credit)
 

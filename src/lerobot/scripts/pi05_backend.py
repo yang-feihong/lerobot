@@ -120,9 +120,11 @@ class Pi05Backend:
     def poll(self, after: int, wait_ms: int = 0) -> dict[str, Any] | None:
         if self.closed:
             raise OSError("Backend session closed")
+        self._check_failure()
         if self.admission is not None:
             self.admission.check()
         record = getattr(self.engine,"next_after",self.engine.latest_after)(after, wait_ms)
+        self._check_failure()
         if record is None:
             return None
         values = self.api.action_packet_values(record)
@@ -132,6 +134,11 @@ class Pi05Backend:
                 values.update(('execution_' + name, self.api.np.asarray(value))
                               for name, value in timing.items())
         return values
+
+    def _check_failure(self):
+        error = getattr(self.engine, '_last_error', None)
+        if error is not None:
+            raise RuntimeError('inference_failed: ' + str(error))
 
     def close(self) -> None:
         if self.closed:

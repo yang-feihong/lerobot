@@ -113,6 +113,8 @@ def test_sidecar_backfills_after_writer_exits_and_skips_verified_runs(tmp_path, 
     queue = tmp_path / "training-run/wandb_sync"
     queue.mkdir(parents=True)
     connection = wandb_sync.connect(queue / "journal.sqlite3")
+    wandb_sync.write_meta(connection, "finished", {"exit_code": 0})
+    wandb_sync.publish_finished(queue, {"exit_code": 0})
     add(connection, "log", {"optimizer_step": 42})
     if verified:
         wandb_sync.write_meta(connection, "last_verified_upload", {"sequence": 1})
@@ -149,6 +151,62 @@ def test_reconnect_skips_acknowledged_logs_but_replays_definitions(tmp_path):
     ]
 
 
+def test_shared_storage_watcher_does_not_open_another_nodes_journal(tmp_path, monkeypatch):
+    for name in ["owned", "other-node"]:
+        root = tmp_path / name / "wandb_sync"
+        root.mkdir(parents=True)
+        connection = wandb_sync.connect(root / "journal.sqlite3")
+        wandb_sync.write_meta(connection, "finished", {"exit_code": 0})
+        wandb_sync.publish_finished(root, {"exit_code": 0})
+        add(connection, "log", {"optimizer_step": 42})
+        connection.close()
+    opened = []
+    original_connect = wandb_sync.sqlite3.connect
+
+    def connect(path, **kwargs):
+        opened.append(path)
+        assert "/owned/" in path and "mode=ro" in path
+        return original_connect(path, **kwargs)
+
+    started = []
+    monkeypatch.setattr(wandb_sync.sqlite3, "connect", connect)
+    monkeypatch.setattr(wandb_sync.subprocess, "Popen", lambda command, **kw: started.append(command))
+    monkeypatch.setattr(wandb_sync.time, "sleep", lambda seconds: (_ for _ in ()).throw(StopIteration()))
+    with pytest.raises(StopIteration):
+        wandb_sync.watch_runs(tmp_path, ["owned"])
+    assert len(opened) == 1 and len(started) == 1
+    assert "owned" in started[0][-1]
+    assert not (tmp_path / "other-node/wandb_sync/uploader.lock").exists()
+
+
+def test_detached_sidecar_never_takes_over_an_active_wal_writer(tmp_path, monkeypatch):
+    root = tmp_path / "active/wandb_sync"
+    root.mkdir(parents=True)
+    connection = wandb_sync.connect(root / "journal.sqlite3")
+    add(connection, "log", {"optimizer_step": 42})
+    wandb_sync.write_meta(connection, "finished", None)
+    connection.close()
+    started = []
+    monkeypatch.setattr(wandb_sync.subprocess, "Popen", lambda command, **kw: started.append(command))
+    monkeypatch.setattr(
+        wandb_sync.sqlite3, "connect", lambda *a, **kw: pytest.fail("active WAL must not be opened")
+    )
+
+    def stop(seconds):
+        raise StopIteration
+
+    monkeypatch.setattr(wandb_sync.time, "sleep", stop)
+    with pytest.raises(StopIteration):
+        wandb_sync.watch_runs(tmp_path, ["active"])
+    assert started == []
+
+
+@pytest.mark.parametrize("names", [[], ["../other"], ["/absolute"], ["."]])
+def test_shared_storage_watcher_rejects_broad_or_escaping_scope(tmp_path, names):
+    with pytest.raises(ValueError, match="immediate run directory names"):
+        wandb_sync.watch_runs(tmp_path, names)
+
+
 def test_failed_upload_keeps_durable_events_for_retry(tmp_path):
     path = tmp_path / "journal.sqlite3"
     connection = wandb_sync.connect(path)
@@ -179,7 +237,7 @@ def test_migrated_run_uses_persistent_offset_not_optimizer_step(tmp_path, sdk_re
     sdk.finish = lambda **kw: None
     sdk.Api = lambda **kw: SimpleNamespace(
         run=lambda path: SimpleNamespace(
-            summary={"_step": max([entry[1]["step"] for entry in sdk.logs] or [max(42199, sdk.run.step - 1)])}
+            lastHistoryStep=max([entry[1]["step"] for entry in sdk.logs] or [max(42199, sdk.run.step - 1)])
         )
     )
     wandb_sync.upload_session(sdk, connection, tmp_path)
@@ -190,6 +248,108 @@ def test_migrated_run_uses_persistent_offset_not_optimizer_step(tmp_path, sdk_re
     sdk.logs.clear()
     wandb_sync.upload_session(sdk, connection, tmp_path)
     assert sdk.logs == []
+
+
+def test_stale_summary_does_not_replay_or_reject_committed_final_eval(tmp_path):
+    connection = wandb_sync.connect(tmp_path / "journal.sqlite3")
+    wandb_sync.write_meta(
+        connection, "init", {"id": "stable", "project": "project", "entity": None, "tags": []}
+    )
+    wandb_sync.write_meta(connection, "finished", {"exit_code": 0})
+    wandb_sync.write_meta(connection, "cloud_step_offset", 0)
+    add(connection, "log", {"optimizer_step": 150000, "overview/train_loss": 0.1})
+    add(connection, "log", {"optimizer_step": 150000, "overview/val_loss": 0.2})
+    sdk = FakeSDK()
+    sdk.run = SimpleNamespace(step=3, tags=(), entity="entity", project="project", id="stable")
+    sdk.Settings = lambda **kw: kw
+    sdk.init = lambda **kw: None
+    sdk.finish = lambda **kw: None
+    sdk.Api = lambda **kw: SimpleNamespace(
+        run=lambda path: SimpleNamespace(summary={"_step": 1}, lastHistoryStep=2)
+    )
+    wandb_sync.upload_session(sdk, connection, tmp_path)
+    assert sdk.logs == []
+    # Only the writer may publish this marker. An older uploader must not
+    # recreate it after a resumed writer has removed the previous marker.
+    assert not (tmp_path / "finished.json").exists()
+    assert wandb_sync.read_meta(connection, "last_verified_upload")["sequence"] == 2
+    assert connection.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 2
+
+
+def test_history_cursor_does_not_trust_a_summary_ahead_of_history():
+    sdk = SimpleNamespace(
+        Api=lambda **kw: SimpleNamespace(
+            run=lambda path: SimpleNamespace(summary={"_step": 100}, lastHistoryStep=5)
+        )
+    )
+    assert wandb_sync.cloud_history_step(sdk, "entity/project/run") == 5
+
+
+def test_writer_keeps_ownership_until_finished_marker_is_published(tmp_path, monkeypatch):
+    import fcntl
+
+    recorder = object.__new__(wandb_sync.LocalWandB)
+    recorder.root = tmp_path
+    recorder.closed = False
+    recorder.wandb = SimpleNamespace(finish=lambda: None)
+    recorder.connection = wandb_sync.connect(tmp_path / "journal.sqlite3")
+    recorder.writer_lock = (tmp_path / "writer.lock").open("a")
+    fcntl.flock(recorder.writer_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    original = wandb_sync.publish_finished
+
+    def publish(root, end):
+        assert not recorder.writer_lock.closed
+        with (tmp_path / "writer.lock").open("a") as competing:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        original(root, end)
+
+    monkeypatch.setattr(wandb_sync, "publish_finished", publish)
+    try:
+        recorder.close(success=True)
+        assert recorder.writer_lock.closed
+        assert json.loads((tmp_path / "finished.json").read_text()) == {"exit_code": 0}
+    finally:
+        recorder.writer_lock.close()
+
+
+@pytest.mark.parametrize("advancing", [False, True])
+def test_active_uploader_reconnects_only_when_cloud_acknowledgement_stalls(tmp_path, monkeypatch, advancing):
+    connection = wandb_sync.connect(tmp_path / "journal.sqlite3")
+    wandb_sync.write_meta(
+        connection, "init", {"id": "stable", "project": "project", "entity": None, "tags": []}
+    )
+    add(connection, "log", {"optimizer_step": 42})
+    sdk = FakeSDK()
+    sdk.run = SimpleNamespace(step=0, tags=(), entity="entity", project="project", id="stable")
+    sdk.Settings = lambda **kw: kw
+    sdk.init = lambda **kw: None
+    sdk.finish = lambda **kw: None
+    ticks = iter(range(0, 10000, 60))
+    monkeypatch.setattr(wandb_sync.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(wandb_sync.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(wandb_sync, "writer_alive", lambda root: False)
+    checks = []
+
+    def cloud_step(*args):
+        checks.append(True)
+        if advancing and len(checks) >= 5:
+            wandb_sync.write_meta(connection, "finished", {"exit_code": 0})
+        return sdk.logs[-1][1]["step"] if advancing and sdk.logs else -1
+
+    monkeypatch.setattr(wandb_sync, "cloud_history_step", cloud_step)
+    if advancing:
+        wandb_sync.upload_session(sdk, connection, tmp_path)
+        assert wandb_sync.read_meta(connection, "last_verified_upload")["sequence"] == 1
+    else:
+        with pytest.raises(ConnectionError, match="stalled for 180 seconds"):
+            wandb_sync.upload_session(sdk, connection, tmp_path)
+        assert wandb_sync.read_meta(connection, "last_verified_upload") is None
+        assert wandb_sync.read_meta(connection, "upload_progress")["acknowledged_sequence"] == -1
+    assert connection.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 1
+    assert len(sdk.logs) == 1
+    if advancing:
+        assert len(checks) >= 5  # A missing cross-container lock did not end the live session.
 
 
 def test_actual_sdk_training_starts_without_network_and_journals(tmp_path, monkeypatch):
@@ -253,4 +413,5 @@ def test_actual_sdk_training_starts_without_network_and_journals(tmp_path, monke
     assert any(row.get("optimizer_step") == 42010 for row in rows)
     connection = wandb_sync.connect(tmp_path / "wandb_sync/journal.sqlite3")
     assert wandb_sync.read_meta(connection, "finished") == {"exit_code": 0}
+    assert json.loads((recorder.root / "finished.json").read_text()) == {"exit_code": 0}
     assert any(kind == "log" for (kind,) in connection.execute("SELECT kind FROM events"))

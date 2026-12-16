@@ -120,6 +120,26 @@ def wait_calls(p, count):
         assert p.called.wait_for(lambda: len(p.calls) >= count, 2)
 
 
+@pytest.mark.parametrize('where', ['prepare', 'model'])
+def test_worker_failure_stops_once_instead_of_silently_retrying(where):
+    calls = []
+    def fail(value, **kwargs):
+        calls.append(value)
+        raise RuntimeError('injected terminal inference error')
+    p = engine(prepare=fail if where == 'prepare' else None)
+    if where == 'model':
+        p.policy.predict_action_chunk_in_eval = fail
+    try:
+        p.submit(packet(1))
+        p._worker.join(timeout=2)
+        assert not p._worker.is_alive()
+        assert len(calls)==1
+        assert 'injected terminal inference error' in p._last_error
+        assert p._stop.is_set()
+    finally:
+        p.stop()
+
+
 def wait_record(p, sequence):
     with p._records_lock:
         assert p._records_lock.wait_for(lambda: p._latest_record and p._latest_record.sequence >= sequence, 2)

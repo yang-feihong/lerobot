@@ -1,4 +1,4 @@
-"""Bounded microbatch executor. Session state never enters the shared model.
+"""FIFO executor with bounded GPU microbatches and source-owned cancellation.
 
 Each caller owns one outstanding request. Compatible ready inputs are collected
 for at most 3ms, evaluated in ONE network call, and split before postprocessing.
@@ -6,7 +6,7 @@ SYNC and RTC are separate groups; RTC delay/horizon/prefix are per row.
 """
 
 from collections import deque
-from concurrent.futures import Future
+from concurrent.futures import CancelledError, Future, TimeoutError
 from dataclasses import fields, is_dataclass
 from threading import Condition, Thread
 import time
@@ -64,11 +64,12 @@ class BatchInference:
         self.external_worker = external_worker
         self.inflight = 0
         self.calls = self.rows = self.largest_batch = 0
+        self.cancelled = self.failed = 0
         self.thread = owner._worker if external_worker else Thread(target=self._run, name='pi05-batch-model', daemon=True)
         if not external_worker:
             self.thread.start()
 
-    def predict(self, batch, conditioning, mode):
+    def predict(self, batch, conditioning, mode, *, cancelled=None):
         future = Future()
         # PreparedPI05Input includes images, text, state and all memory masks.
         # Never re-run stateful processors on a concatenated raw batch.
@@ -79,9 +80,32 @@ class BatchInference:
                 raise RuntimeError('Batch executor closed')
             if self.capacity is not None and len(self.queue) >= self.capacity:
                 raise RuntimeError('batch_busy: bounded input capacity exhausted')
-            self.queue.append((mode, batch, conditioning, future))
+            self.queue.append((mode, batch, conditioning, future, time.monotonic()))
             self.condition.notify()
-        return future.result()
+        while True:
+            if cancelled is not None and cancelled():
+                # A launched CUDA call cannot be interrupted. Detach its result;
+                # the owner still retains its tensors until the call completes.
+                with self.condition:
+                    if future.cancel():
+                        self.cancelled += 1
+                        self.queue = deque(item for item in self.queue if item[3] is not future)
+                        self.condition.notify_all()
+                raise CancelledError('Source session stopped or epoch changed')
+            try:
+                return future.result(timeout=.05)
+            except TimeoutError:
+                if future.done():
+                    return future.result()  # A model-raised TimeoutError is terminal.
+
+    def status(self):
+        with self.condition:
+            return dict(calls=self.calls, rows=self.rows, largest_batch=self.largest_batch,
+                        max_batch_size=self.max_batch_size, queued=len(self.queue),
+                        inflight=self.inflight, cancelled=self.cancelled, failed=self.failed,
+                        oldest_wait_seconds=(max(0., time.monotonic()-self.queue[0][4])
+                                             if self.queue else 0.),
+                        worker_alive=self.thread.is_alive())
 
     def close(self):
         with self.condition:
@@ -115,23 +139,31 @@ class BatchInference:
             group = [first]
             deadline = time.monotonic() + self.wait_seconds
             while len(group) < self.max_batch_size:
-                matching = next((i for i, item in enumerate(self.queue) if item[0] == first[0]), None)
-                if matching is not None:
-                    group.append(self.queue[matching])
-                    del self.queue[matching]
+                # FIFO across independent sources and modes. Do not let newer
+                # SYNC traffic overtake an older RTC request (or vice versa).
+                if self.queue and self.queue[0][0] == first[0]:
+                    group.append(self.queue.popleft())
                     continue
+                if self.queue:
+                    break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or self.closed:
                     break
                 self.condition.wait(remaining)
             self.inflight += 1
         try:
-            outputs = self._evaluate_once(group)
-            for item, output in zip(group, outputs, strict=True):
-                item[3].set_result(output)
+            group = [item for item in group if not item[3].cancelled()]
+            outputs = self._evaluate_once(group) if group else []
+            with self.condition:
+                for item, output in zip(group, outputs, strict=True):
+                    if not item[3].cancelled():
+                        item[3].set_result(output)
         except Exception as exc:
-            for item in group:
-                item[3].set_exception(exc)
+            with self.condition:
+                self.failed += len(group)
+                for item in group:
+                    if not item[3].cancelled():
+                        item[3].set_exception(exc)
         finally:
             with self.condition:
                 self.inflight -= 1

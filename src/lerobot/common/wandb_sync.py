@@ -120,6 +120,15 @@ def write_meta(connection, key, value):
         connection.execute("INSERT OR REPLACE INTO metadata VALUES (?,?)", (key, json.dumps(value)))
 
 
+def publish_finished(root, end):
+    temporary = root / ("finished.json." + uuid.uuid4().hex)
+    with temporary.open("w") as stream:
+        json.dump(end, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, root / "finished.json")
+
+
 def replay_events(wandb, connection, cursor, offset, acknowledged):
     # Release the SQLite read transaction before touching the network/SDK.
     events = connection.execute(
@@ -167,7 +176,7 @@ def upload_session(wandb, connection, root):
     cloud_path = f"{wandb.run.entity}/{wandb.run.project}/{wandb.run.id}"
     # Some SDK versions expose run.step == 0 immediately after resume. Read
     # the server cursor too, or migrated runs silently reject lower steps.
-    cloud_step = int(wandb.Api(timeout=20).run(cloud_path).summary.get("_step", -1))
+    cloud_step = cloud_history_step(wandb, cloud_path)
     resumed_step = max(wandb.run.step, cloud_step + 1)
     offset = read_meta(connection, "cloud_step_offset")
     if offset is None:
@@ -177,23 +186,55 @@ def upload_session(wandb, connection, root):
         write_meta(connection, "cloud_step_offset", offset)
     acknowledged = resumed_step - 1 - offset
     cursor = 0
+    last_progress = time.monotonic()
+    next_check = last_progress + 60
+    last_cloud_step = cloud_step
     while True:
+        now = time.monotonic()
+        if now >= next_check:
+            actual_step = cloud_history_step(wandb, cloud_path)
+            last_log = connection.execute(
+                "SELECT MAX(sequence) FROM events WHERE sequence<=? AND kind IN ('log','video')",
+                (cursor,),
+            ).fetchone()[0]
+            write_meta(
+                connection,
+                "upload_progress",
+                {
+                    "time": time.time(),
+                    "acknowledged_sequence": actual_step - offset,
+                    "enqueued_log_sequence": last_log,
+                },
+            )
+            if actual_step > last_cloud_step or last_log is None or actual_step >= offset + last_log:
+                last_progress = now
+            elif now - last_progress >= 180:
+                raise ConnectionError("W&B history upload stalled for 180 seconds; reconnecting")
+            last_cloud_step = actual_step
+            next_check = now + 60
         cursor, count = replay_events(wandb, connection, cursor, offset, acknowledged)
         if count:
             continue
         end = read_meta(connection, "finished")
-        if end is not None or not writer_alive(root):
-            wandb.finish(exit_code=end["exit_code"] if end is not None else 1)
+        # A detached uploader may run in another VM/container where flock
+        # visibility is not a trustworthy writer-liveness signal.
+        if end is not None:
+            wandb.finish(exit_code=end["exit_code"])
             last_log = connection.execute(
                 "SELECT MAX(sequence) FROM events WHERE kind IN ('log','video')"
             ).fetchone()[0]
-            if last_log is not None:
-                summary = wandb.Api(timeout=20).run(cloud_path).summary
-                if int(summary.get("_step", -1)) < offset + last_log:
-                    raise ConnectionError("Cloud has not acknowledged the durable journal")
+            if last_log is not None and cloud_history_step(wandb, cloud_path) < offset + last_log:
+                raise ConnectionError("Cloud has not acknowledged the durable journal")
             write_meta(connection, "last_verified_upload", {"time": time.time(), "sequence": cursor})
             return
         time.sleep(2)
+
+
+def cloud_history_step(wandb, cloud_path):
+    run = wandb.Api(timeout=20).run(cloud_path)
+    # Summary reducers can leave _step behind the committed history (notably
+    # the final evaluation row). Only history is authoritative for replay.
+    return int(run.lastHistoryStep)
 
 
 def writer_alive(root):
@@ -227,19 +268,39 @@ def upload_pending(root):
                 time.sleep(60)
 
 
-def watch_runs(root):
+def watch_runs(root, run_names=None):
     """Run in the independent CPU backfill container, not a training worker."""
+    if run_names is not None and (
+        not run_names or any(not name or Path(name).name != name or name in {".", ".."} for name in run_names)
+    ):
+        raise ValueError("Expected an explicit list of immediate run directory names")
     while True:
-        for database in root.glob("*/wandb_sync/journal.sqlite3"):
+        databases = (
+            root.glob("*/wandb_sync/journal.sqlite3")
+            if run_names is None
+            else (root / name / "wandb_sync/journal.sqlite3" for name in run_names)
+        )
+        for database in databases:
+            if not database.is_file():
+                continue
             queue = database.parent
             try:
+                # Do not even open an active queue's WAL from another kernel.
+                marker = queue / "finished.json"
+                if not marker.is_file():
+                    continue
+                end = json.loads(marker.read_text())
                 with (queue / "uploader.lock").open("a") as lock:
                     try:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
                         continue
-                connection = connect(database)
+                # Active WAL queues must stay in the writer's container.
+                # Detached sidecars only read status and handle explicit ends.
+                connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=30)
                 try:
+                    if read_meta(connection, "finished") != end or end is None:
+                        continue
                     last = read_meta(connection, "last_verified_upload")
                     sequence = connection.execute("SELECT COALESCE(MAX(sequence),0) FROM events").fetchone()[
                         0
@@ -269,6 +330,7 @@ class LocalWandB:
         (self.root / "online").mkdir(exist_ok=True)
         self.writer_lock = (self.root / "writer.lock").open("a")
         fcntl.flock(self.writer_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        (self.root / "finished.json").unlink(missing_ok=True)
         self.connection = connect(self.root / "journal.sqlite3")
         journal_args = {
             key: value for key, value in init_args.items() if key not in {"dir", "mode", "resume", "settings"}
@@ -325,6 +387,7 @@ class LocalWandB:
         write_meta(self.connection, "finished", {"exit_code": 0 if success else 1})
         self.closed = True
         self.connection.close()
+        publish_finished(self.root, {"exit_code": 0 if success else 1})
         self.writer_lock.close()
 
 
@@ -339,5 +402,7 @@ if __name__ == "__main__":
         )
     elif sys.argv[1] == "--watch-root":
         watch_runs(Path(sys.argv[2]))
+    elif sys.argv[1] == "--watch-runs":
+        watch_runs(Path(sys.argv[2]), sys.argv[3:])
     else:
         upload_pending(Path(sys.argv[1]))

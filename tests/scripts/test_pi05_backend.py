@@ -74,3 +74,17 @@ def test_known_rejection_is_distinct_from_ambiguous_backend_failure():
     with pytest.raises(RuntimeError, match="rejected: bad shape"):
         backend.submit(Prepared(flat))
     engine.submit.assert_not_called()
+
+
+@pytest.mark.parametrize('during_wait', [False, True])
+def test_async_failure_is_explicit_instead_of_polling_forever(during_wait):
+    engine = SimpleNamespace(_last_error=None)
+    def latest(after, wait):
+        engine._last_error = 'RuntimeError: injected inference failure'
+        return None
+    engine.latest_after = latest
+    if not during_wait:
+        engine._last_error = 'RuntimeError: injected inference failure'
+    backend = Pi05Backend(engine, api)
+    with pytest.raises(RuntimeError, match='inference_failed: .*injected inference failure'):
+        backend.poll(0, 20)

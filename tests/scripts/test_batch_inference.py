@@ -1,6 +1,6 @@
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import dataclass
-from threading import Lock, current_thread
+from threading import Event, Lock, current_thread
 from types import SimpleNamespace
 
 import pytest
@@ -131,5 +131,111 @@ def test_production_executor_keeps_cuda_owner_thread():
             assert future.result()[0].shape == (1,6,3)
         assert threads == [owner._worker]
         assert broker.thread is owner._worker
+    finally:
+        broker.close()
+
+
+def broker_fixture(policy=None):
+    owner = SimpleNamespace(policy=policy or Policy(), rtc_config=SimpleNamespace(enabled=False),
+        _worker=current_thread(), _model_lock=Lock(), device=torch.device('cpu'))
+    return BatchInference(owner, external_worker=True, wait_seconds=0)
+
+
+def enqueue(pool, broker, i, mode='SYNC', **kwargs):
+    future = pool.submit(broker.predict, {},
+        dict(prepared_images=Ready(torch.full((1,6,3), float(i)), torch.ones(1,6))), mode, **kwargs)
+    with broker.condition:
+        assert broker.condition.wait_for(lambda: broker.queue and
+            broker.queue[-1][2]['prepared_images'].state[0,0,0] == i, timeout=2)
+    return future
+
+
+def test_independent_sources_fifo_across_modes_and_backlog_has_no_busy_rejection():
+    broker = broker_fixture()
+    try:
+        with ThreadPoolExecutor(12) as pool:
+            futures = [enqueue(pool, broker, i, 'RTC' if i == 1 else 'SYNC') for i in range(12)]
+            assert broker.status()['queued'] == 12
+            assert broker.run_once()
+            assert futures[0].result(timeout=1)[0].min() == 0
+            assert not futures[1].done()
+            assert broker.run_once()
+            assert futures[1].result(timeout=1)[0].min() == 1
+            assert not futures[2].done()
+            while broker.run_once():
+                pass
+            for i, future in enumerate(futures):
+                assert future.result()[0].min() == i
+        assert broker.status()['queued'] == 0
+        assert broker.status()['rows'] == 12
+    finally:
+        broker.close()
+
+
+def test_cancel_queued_source_reclaims_without_waiting_for_model():
+    broker = broker_fixture()
+    stop = Event()
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            first = enqueue(pool, broker, 1, cancelled=stop.is_set)
+            second = enqueue(pool, broker, 2)
+            stop.set()
+            with pytest.raises(CancelledError):
+                first.result(timeout=1)
+            assert broker.status()['queued'] == 1
+            assert broker.run_once()
+            assert second.result()[0].min() == 2
+        assert broker.status()['cancelled'] == 1
+        assert len(broker.owner.policy.calls) == 1
+    finally:
+        broker.close()
+
+
+def test_cancel_inflight_detaches_result_without_aborting_other_sources():
+    entered, release, stop = Event(), Event(), Event()
+    class Slow(Policy):
+        def predict_action_chunk_raw_in_eval(self, *args, **kwargs):
+            entered.set()
+            assert release.wait(2)
+            return super().predict_action_chunk_raw_in_eval(*args, **kwargs)
+    broker = broker_fixture(Slow())
+    try:
+        with ThreadPoolExecutor(3) as pool:
+            first = enqueue(pool, broker, 1, cancelled=stop.is_set)
+            second = enqueue(pool, broker, 2)
+            running = pool.submit(broker.run_once)
+            assert entered.wait(1)
+            stop.set()
+            with pytest.raises(CancelledError):
+                first.result(timeout=1)
+            release.set()
+            assert running.result()
+            assert second.result()[0].min() == 2
+            assert broker.status()['inflight'] == 0
+    finally:
+        release.set()
+        broker.close()
+
+
+def test_failed_batch_is_terminal_and_later_independent_source_can_run():
+    class FailOnce(Policy):
+        attempts = 0
+        def predict_action_chunk_raw_in_eval(self, *args, **kwargs):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise TimeoutError('injected model failure')
+            return super().predict_action_chunk_raw_in_eval(*args, **kwargs)
+    broker = broker_fixture(FailOnce())
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            first = enqueue(pool, broker, 1)
+            assert broker.run_once()
+            with pytest.raises(TimeoutError, match='injected'):
+                first.result(timeout=1)
+            second = enqueue(pool, broker, 2)
+            assert broker.run_once()
+            assert second.result()[0].min() == 2
+        assert broker.owner.policy.attempts == 2
+        assert broker.status()['failed'] == 1
     finally:
         broker.close()
