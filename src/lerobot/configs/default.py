@@ -56,8 +56,8 @@ class DatasetConfig:
     task_variants_path: str | None = None
     # When task variants are available, sample one variant per training sample.
     random_task_variant: bool = True
-    # Keep eval deterministic by default; set True to apply task variants during eval loss too.
-    eval_task_variant: bool = False
+    # Kept for loading historical configs; evaluation shares the setting above.
+    eval_task_variant: bool = False  # Legacy serialized field; loss validation follows random_task_variant.
     # Optional instruction-relative views over the same physical samples.
     # This supersedes task_variants_path when present without rewriting data.
     semantic_views_path: str | None = None

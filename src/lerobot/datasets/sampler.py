@@ -67,6 +67,7 @@ class EpisodeAwareSampler:
         sampling_group_weights: list[float] | None = None,
         sampling_group_labels: list[str] | None = None,
         sampling_group_frame_weights: list[np.ndarray] | None = None,
+        sampling_group_states: list[str] | None = None,
     ):
         """
         Args:
@@ -186,6 +187,11 @@ class EpisodeAwareSampler:
             sampling_group_frame_indices, sampling_group_weights
         )
         self._sampling_group_frame_weights = None
+        if sampling_group_states is not None:
+            if sampling_group_labels is None or len(sampling_group_states) != len(sampling_group_labels):
+                raise ValueError("Sampling states require one state per labeled group")
+            if any(not isinstance(state, str) or not state for state in sampling_group_states):
+                raise ValueError("Sampling states must be nonempty state names")
         if sampling_group_labels is not None:
             if not shuffle:
                 raise ValueError("Labeled relation sampling requires shuffle=True")
@@ -197,12 +203,15 @@ class EpisodeAwareSampler:
                 )
             if any(not isinstance(label, str) or not label for label in sampling_group_labels):
                 raise ValueError("Relation labels must be nonempty canonical instruction names")
-            for label in set(sampling_group_labels):
+            # Entry lookback intentionally overlaps physical-state pools. Keep
+            # their mixture masses; duplicates within a state/intent still fail.
+            contexts = list(zip(sampling_group_states, sampling_group_labels, strict=True)) if sampling_group_states is not None else sampling_group_labels
+            for label in set(contexts):
                 positions = np.concatenate(
                     [
                         pool
                         for pool, name in zip(
-                            self._sampling_group_positions, sampling_group_labels, strict=True
+                            self._sampling_group_positions, contexts, strict=True
                         )
                         if name == label
                     ]
@@ -330,12 +339,14 @@ class EpisodeAwareSampler:
             remaining -= take
         return torch.cat(parts) if parts else torch.empty(0, dtype=torch.int64)
 
-    def _mixture_order(self, generator: torch.Generator) -> torch.Tensor:
-        counts = self._weighted_counts(self._num_frames, self.source_weights)
+    def _mixture_order(self, generator: torch.Generator, total: int | None = None) -> torch.Tensor:
+        counts = self._weighted_counts(self._num_frames if total is None else total, self.source_weights)
         source_parts = []
         for positions, priority_positions, count in zip(
             self._source_positions, self._source_priority_positions, counts, strict=True
         ):
+            if not count:
+                continue
             source_pool = torch.from_numpy(positions)
             if self._sampling_weights is not None:
                 weights = torch.from_numpy(self._sampling_weights[positions])
@@ -362,10 +373,12 @@ class EpisodeAwareSampler:
         combined = torch.cat(source_parts)
         return combined[torch.randperm(len(combined), generator=generator)]
 
-    def _sampling_group_order(self, generator: torch.Generator) -> torch.Tensor:
-        counts = self._weighted_counts(self._num_frames, self.sampling_group_weights)
+    def _sampling_group_order(self, generator: torch.Generator, total: int | None = None) -> torch.Tensor:
+        counts = self._weighted_counts(self._num_frames if total is None else total, self.sampling_group_weights)
         parts = []
         for group_index, (pool, count) in enumerate(zip(self._sampling_group_positions, counts, strict=True)):
+            if not count:
+                continue
             tensor_pool = torch.from_numpy(pool)
             weights = (
                 self._sampling_group_frame_weights[group_index]
@@ -416,6 +429,38 @@ class EpisodeAwareSampler:
     def indices(self) -> list[int]:
         """Materialized frame indices in unshuffled order; O(num_frames), introspection only."""
         return [self._frame_index(k) for k in range(self._num_frames)]
+
+    def fixed_eval_indices(self, max_samples: int = 0, *, seed: int = 0) -> list[int | tuple[int, str]]:
+        """Draw a bounded, reproducible evaluation set from this sampler's distribution.
+
+        Reuse training's group quotas, frame weights, source mixture and priority
+        pools. Never consume or modify the training sampler's epoch/resume state
+        or global RNG. Zero means an epoch-sized evaluation, not natural mixing.
+        """
+        if max_samples < 0:
+            raise ValueError("max_samples must be non-negative")
+        total = max_samples or self._num_frames
+        generator = torch.Generator().manual_seed(seed)
+        if self._sampling_group_positions is not None:
+            order = self._sampling_group_order(generator, total)
+        elif self._source_positions is not None:
+            order = self._mixture_order(generator, total)
+        elif self._sampling_weights is not None:
+            order = torch.multinomial(
+                torch.from_numpy(self._sampling_weights), total, replacement=True, generator=generator
+            )
+        else:
+            priority_count = round(total * self.priority_fraction)
+            uniform = self._draw_from_pool(torch.arange(self._num_frames), total-priority_count, generator)
+            priority = self._draw_from_pool(torch.from_numpy(self._priority_positions), priority_count, generator)
+            combined = torch.cat((uniform, priority))
+            order = combined[torch.randperm(total, generator=generator)]
+        if self._sampling_group_labels is None:
+            return [self._frame_index(int(position)) for position in order]
+        return [
+            (self._frame_index(int(position)), self._sampling_group_labels[int(group)])
+            for position, group in order
+        ]
 
     def set_epoch(self, epoch: int) -> None:
         self._epoch = epoch

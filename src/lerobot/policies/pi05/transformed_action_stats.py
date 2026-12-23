@@ -15,11 +15,11 @@ from lerobot.datasets.semantic_views import (
     _view_kind_weight,
     apply_semantic_views_to_batch,
     semantic_sample_views,
+    semantic_sampling_start,
 )
 from lerobot.utils.constants import ACTION, OBS_STATE
 
 from .action_history import command_reference_anchor
-from .ee_reference_contract import EE_ONLY, reference_only
 from .b2_action_transform import (
     ARM_TELEOP_INACTIVE_NAME,
     TASK_BLOCKED_NAME,
@@ -32,6 +32,7 @@ from .b2_action_transform import (
     encode_b2_action_chunk,
     select_dataset_action_supervision,
 )
+from .ee_reference_contract import EE_ONLY, reference_only
 
 PI05_TRANSFORMED_ACTION_STATS_NAME = "pi05_transformed_action_stats.json"
 EE_VALID_TRANSITION_COUNT_KEYS = (
@@ -142,6 +143,11 @@ def _restore_immutable_statistics(
     recorded = saved["dataset"]
     if Path(recorded["root"]).resolve() != root or recorded["repo_id"] != str(dataset.repo_id):
         raise ValueError("Checkpoint statistics immutable dataset identity changed")
+    entry_starts = {} if semantic_views is None else {
+        f"{episode}/{phase}": start for (episode, phase), start in semantic_views.stage_entry_starts.items()
+    }
+    if recorded.get("stage_entry_starts", {}) != entry_starts:
+        raise ValueError("Checkpoint statistics sampling changed: stage_entry_starts; use an explicit dataset fork")
     expected = {
         "semantic_view_sha256": semantic_views.sha256 if semantic_views is not None else None,
         "semantic_phases": list(semantic_phases or []),
@@ -400,12 +406,13 @@ def _semantic_start_frames(
         return np.empty(0, dtype=np.int64)
     starts = np.concatenate(
         [
-            np.arange(segment.frame_start, min(segment.frame_stop, episode_length), dtype=np.int64)
+            np.arange(semantic_sampling_start(catalog, episode_index, segment),
+                      min(segment.frame_stop, episode_length), dtype=np.int64)
             for segment in selected
         ]
     )
-    if len(starts) != len(np.unique(starts)):
-        raise ValueError(f"semantic phase segments overlap for episode {episode_index}")
+    # Entry ranges may overlap the preceding physical stage intentionally.
+    starts = np.unique(starts)
     return np.asarray(
         [
             frame
@@ -706,6 +713,9 @@ def compute_transformed_action_stats(
             "semantic_phases": list(semantic_phases or []),
             "semantic_view_kind_weights": dict(semantic_view_kind_weights or {}),
             "semantic_state_instruction_matrix": dict(semantic_state_instruction_matrix or {}),
+            "stage_entry_starts": {} if semantic_views is None else {
+                f"{episode}/{phase}": start for (episode, phase), start in semantic_views.stage_entry_starts.items()
+            },
         },
         "schema": {
             **schema,

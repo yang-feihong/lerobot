@@ -19,8 +19,10 @@ class SemanticInputAudit:
         changed = False
         for row, original in enumerate(original_tasks):
             episode, frame = int(batch["episode_index"][row]), int(batch["frame_index"][row])
-            state = semantic_state_for_frame(self.catalog, episode, frame, self.matrix).phase
             intent = batch["semantic_view_name"][row].rsplit("/", 1)[0]
+            if not any(intent in row for row in self.matrix.values()):
+                raise ValueError(f"Sampled instruction outside preset: {intent}")
+            state = semantic_state_for_frame(self.catalog, episode, frame, self.matrix, intent=intent).phase
             if intent not in self.matrix[state]:
                 raise ValueError(f"Sampled instruction outside preset: {state} x {intent}")
             key = f"{state}/{intent}"

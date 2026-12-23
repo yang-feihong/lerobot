@@ -66,11 +66,15 @@ def main():
     parser.add_argument("--remote-training-root", required=True)
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--parallel-transfers", type=int, default=1)
+    parser.add_argument("--reuse-video-root", action="append", default=[],
+                        help="Additional remote roots containing accepted datasets whose videos may be hardlinked")
     parser.add_argument("--expected-video-identities", type=Path,
                         help="Optional relative-path identities from a previously verified SHA256 receipt; received bytes still fully hashed")
     args = parser.parse_args()
     if not 1 <= args.parallel_transfers <= 32:
         parser.error("--parallel-transfers must be between 1 and 32")
+    if any(not Path(root).is_absolute() for root in args.reuse_video_root):
+        parser.error("--reuse-video-root must be an absolute remote directory")
     source = args.source.resolve()
     receipt = verify_release(source)
     recipe=receipt['inputs']['request']['recipe']
@@ -106,7 +110,7 @@ def main():
             print(f"Local video identity {index}/{len(receipt['assets']['videos'])}", flush=True)
     result = remote(
         r"""
-import hashlib, json, os, sys
+import concurrent.futures, hashlib, json, os, sys
 from pathlib import Path
 p = json.load(sys.stdin)
 root, training = Path(p["root"]), Path(p["training"])
@@ -114,13 +118,20 @@ training.mkdir(parents=True, exist_ok=True)
 root.mkdir(parents=True, exist_ok=True)
 sizes = {v["size"] for v in p["videos"].values()}
 by_size = {}
-for dataset in training.iterdir():
-    if dataset == root or not dataset.is_dir():
-        continue
-    for path in (dataset / "videos").rglob("*.mp4"):
-        size = path.stat().st_size
-        if size in sizes:
-            by_size.setdefault(size, []).append(path)
+seen = set()
+for search_root in [training, *map(Path, p["reuse_roots"])]:
+    if not search_root.is_dir():
+        raise ValueError(f"Missing remote video reuse root: {search_root}")
+    datasets = [search_root] if (search_root / "videos").is_dir() else search_root.iterdir()
+    for dataset in datasets:
+        resolved = dataset.resolve()
+        if resolved == root.resolve() or resolved in seen or not dataset.is_dir():
+            continue
+        seen.add(resolved)
+        for path in (dataset / "videos").rglob("*.mp4"):
+            size = path.stat().st_size
+            if size in sizes:
+                by_size.setdefault(size, []).append(path)
 cache = {}
 def sha(path):
     stat = path.stat()
@@ -132,8 +143,8 @@ def sha(path):
                 h.update(block)
         cache[key] = h.hexdigest()
     return cache[key]
-linked, existing, missing, bytes_reused = 0, 0, [], 0
-for relative, identity in p["videos"].items():
+def reuse_video(item):
+    relative, identity = item
     target = root / relative
     # Releases may use absolute local symlinks into accepted simulation shards.
     # Remote training must receive the bytes, never a link to a local-only path.
@@ -142,22 +153,30 @@ for relative, identity in p["videos"].items():
     if target.exists():
         if target.stat().st_size != identity["size"] or sha(target) != identity["sha256"]:
             raise ValueError(f"Existing destination video differs: {target}")
-        existing += 1
-        continue
+        return "existing", relative, 0
     matched = next((candidate for candidate in by_size.get(identity["size"], [])
                     if candidate.stat().st_dev == root.stat().st_dev and sha(candidate) == identity["sha256"]), None)
     if matched is None:
-        missing.append(relative)
-        continue
+        return "missing", relative, 0
     target.parent.mkdir(parents=True, exist_ok=True)
     os.link(matched, target)
     if target.stat().st_ino != matched.stat().st_ino:
         raise ValueError("Hardlink inode verification failed")
-    linked += 1
-    bytes_reused += identity["size"]
+    return "linked", relative, identity["size"]
+linked, existing, missing, bytes_reused = 0, 0, [], 0
+with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+    for kind, relative, size in pool.map(reuse_video, p["videos"].items()):
+        if kind == "missing":
+            missing.append(relative)
+        elif kind == "existing":
+            existing += 1
+        else:
+            linked += 1
+            bytes_reused += size
 print(json.dumps(dict(linked=linked, existing=existing, missing=missing, bytes_reused=bytes_reused)))
 """,
-        {"root": remote_root, "training": args.remote_training_root, "videos": videos},
+        {"root": remote_root, "training": args.remote_training_root, "videos": videos,
+         "reuse_roots": args.reuse_video_root},
     )
     print(
         json.dumps(
@@ -194,18 +213,20 @@ print(json.dumps(dict(linked=linked, existing=existing, missing=missing, bytes_r
     )
     verified = remote(
         r"""
-import hashlib, json, sys
+import concurrent.futures, hashlib, json, sys
 from pathlib import Path
 p = json.load(sys.stdin)
 root = Path(p["root"])
-for relative, expected in p["files"].items():
+def verify_file(item):
+    relative, expected = item
     h = hashlib.sha256()
     with (root / relative).open("rb") as stream:
         for block in iter(lambda: stream.read(4 * 1024 * 1024), b""):
             h.update(block)
     if h.hexdigest() != expected:
         raise ValueError(f"Training asset hash mismatch: {relative}")
-for relative, expected in p["videos"].items():
+def verify_video(item):
+    relative, expected = item
     path = root / relative
     if path.stat().st_size != expected["size"]:
         raise ValueError(f"Video size mismatch: {relative}")
@@ -215,6 +236,9 @@ for relative, expected in p["videos"].items():
             h.update(block)
     if h.hexdigest() != expected["sha256"]:
         raise ValueError(f"Video hash mismatch: {relative}")
+with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+    list(pool.map(verify_file, p["files"].items()))
+    list(pool.map(verify_video, p["videos"].items()))
 # A resumed transfer may repartition paths between senders. Only after every
 # final target is verified may its old rsync partial copy be discarded.
 for relative in p["files"].keys() | p["videos"].keys():
@@ -262,6 +286,7 @@ print(json.dumps(dict(training_entry=str(entry))))
         "destination": remote_root,
         "artifact_id": receipt["artifact_id"],
         "parallel_transfers": args.parallel_transfers,
+        "reuse_video_roots": args.reuse_video_root,
         "expected_video_identities": str(args.expected_video_identities) if args.expected_video_identities else None,
         "reused_expected_video_digests": len(expected),
         **result,

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Collection
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -23,7 +24,7 @@ import torch
 
 from lerobot.data_domains import load_episode_domains
 from lerobot.policies.pi05.b2_action_transform import TASK_BLOCKED_KEY
-from lerobot.utils.constants import ACTION
+from lerobot.utils.constants import ACTION, OBS_STATE
 
 FORMAT = "lerobot.semantic_views"
 VERSION = 1
@@ -70,7 +71,7 @@ class SemanticViewCatalog:
     selected_episodes: tuple[int, ...] | None
     segments: dict[int, tuple[SemanticSegment, ...]]
     recording_ids: dict[int, str] = field(default_factory=dict)
-    # Runtime train-split index only; never written into the dataset sidecar.
+    # Runtime per-split index only; never written into the dataset sidecar.
     static_first_action_frames: frozenset[tuple[int, int]] | None = None
     recorded_complete_frames: frozenset[tuple[int, int]] = frozenset()
     eligible_start_ranges: dict[int, tuple[tuple[int, int], ...]] | None = None
@@ -80,6 +81,67 @@ class SemanticViewCatalog:
     future_action_frames: int = 0
     episode_domains: dict[int, str] = field(default_factory=dict)
     image_valid_start_frames: dict[int, int] = field(default_factory=dict)
+    # Loss-sampling entry ranges; physical stages and completion remain immutable.
+    stage_entry_starts: dict[tuple[int, str], int] = field(default_factory=dict)
+
+
+def stage_entry_start(poses: np.ndarray, boundary: int, previous_start: int) -> int:
+    """Walk backwards to the first 50 cm XY or wrapped 30 degree yaw deviation."""
+    poses = np.asarray(poses, dtype=np.float64)
+    if poses.ndim != 2 or poses.shape[1] != 3 or not np.isfinite(poses).all():
+        raise ValueError("Stage-entry lookback requires finite [x, y, yaw] poses")
+    if not 0 <= previous_start <= boundary < len(poses):
+        raise ValueError("Invalid stage-entry lookback bounds")
+    delta = poses[previous_start:boundary] - poses[boundary]
+    yaw = np.abs(np.arctan2(np.sin(delta[:, 2]), np.cos(delta[:, 2])))
+    reached = np.flatnonzero((np.linalg.norm(delta[:, :2], axis=1) >= 0.5) | (yaw >= np.pi / 6))
+    return previous_start + int(reached[-1]) if len(reached) else previous_start
+
+
+def semantic_sampling_start(catalog: SemanticViewCatalog, episode: int, segment: SemanticSegment) -> int:
+    return catalog.stage_entry_starts.get((episode, segment.phase), segment.frame_start)
+
+
+def with_stage_entry_lookback(
+    catalog: SemanticViewCatalog, dataset, *, phases: Collection[str] | None = None
+) -> SemanticViewCatalog:
+    """Extend manipulation entry pools using only the adjacent valid approach."""
+    predecessors = {"handle_press": "approach", "external_object_grasp": "object_approach"}
+    candidates = []
+    physical = catalog.segments if catalog.physical_segments is None else catalog.physical_segments
+    for episode in dataset.episodes or range(dataset.meta.total_episodes):
+        segments = sorted(physical.get(episode, ()), key=lambda s: s.frame_start)
+        for previous, segment in zip(segments, segments[1:], strict=False):
+            if phases is not None and segment.phase not in phases:
+                continue
+            namespace, _, phase = segment.phase.rpartition("::")
+            previous_phase = predecessors.get(phase)
+            expected = f"{namespace}::{previous_phase}" if namespace else previous_phase
+            selected = any(
+                (s.phase, s.frame_start, s.frame_stop)
+                == (segment.phase, segment.frame_start, segment.frame_stop)
+                for s in catalog.segments.get(episode, ())
+            )
+            if (previous_phase is not None and previous.phase == expected
+                    and previous.frame_stop == segment.frame_start and selected):
+                start = max(previous.frame_start, catalog.image_valid_start_frames.get(episode, 0))
+                if start < segment.frame_start:
+                    candidates.append((episode, segment, start))
+    if not candidates:
+        return catalog
+    names = list(dataset.meta.features[OBS_STATE]["names"])
+    indices = [names.index(name) for name in ("b2_position_x", "b2_position_y", "b2_yaw")]
+    table = dataset.hf_dataset.select_columns([OBS_STATE]).with_format("numpy")
+    mapping = dataset.reader._absolute_to_relative_idx
+    starts = {}
+    for episode, segment, start in candidates:
+        offset = int(dataset.meta.episodes[episode]["dataset_from_index"])
+        left, right = offset + start, offset + segment.frame_start
+        if mapping is not None:
+            left, right = mapping[left], mapping[right]
+        poses = np.asarray(table[left : right + 1][OBS_STATE])[:, indices]
+        starts[episode, segment.phase] = start + stage_entry_start(poses, len(poses) - 1, 0)
+    return replace(catalog, stage_entry_starts=starts)
 
 
 def with_semantic_temporal_filter(catalog: SemanticViewCatalog, dataset) -> SemanticViewCatalog:
@@ -218,8 +280,10 @@ def semantic_sample_views(catalog, episode, frame, state_instruction_matrix=None
         if view.frame_start is None or view.frame_start <= frame < view.frame_stop
     )
     if state_instruction_matrix:
-        state = semantic_state_for_frame(catalog, episode, frame, state_instruction_matrix)
-        views = tuple(v for v in views if semantic_view_matches_relation(v, state, state_instruction_matrix))
+        states = _sampling_states(catalog, episode, frame, state_instruction_matrix)
+        views = tuple(v for v in views if any(
+            semantic_view_matches_relation(v, state, state_instruction_matrix) for state in states
+        ))
     return tuple(v for v in views if semantic_view_start_allowed(catalog, v, episode, frame))
 
 
@@ -546,9 +610,9 @@ def semantic_relation_sampling_groups(
                     view, segment, state_instruction_matrix
                 ):
                     continue
-                start = max(
-                    segment.frame_start, segment.frame_start if view.frame_start is None else view.frame_start
-                )
+                start = semantic_sampling_start(catalog, episode, segment)
+                if view.frame_start is not None:
+                    start = max(start, view.frame_start)
                 stop = min(
                     segment.frame_stop, segment.frame_stop if view.frame_stop is None else view.frame_stop
                 )
@@ -709,18 +773,33 @@ def _view_kind_weight(view_kind_weights: dict[str, float] | None, view_kind: str
     return float(view_kind_weights.get(view_kind, 0.0))
 
 
+def _sampling_states(catalog, episode, frame, matrix):
+    return tuple(
+        segment for segment in catalog.segments.get(episode, ())
+        if segment.phase in matrix
+        and semantic_sampling_start(catalog, episode, segment) <= frame < segment.frame_stop
+    )
+
+
 def semantic_state_for_frame(
     catalog: SemanticViewCatalog,
     episode: int,
     frame: int,
     state_instruction_matrix: dict[str, dict[str, dict[str, str]]],
+    *,
+    intent: str | None = None,
 ) -> SemanticSegment:
-    """Return the unique configured physical state containing one frame."""
+    """Prefer the physical state; resolve borrowed entries by their sampled intent."""
     matches = [
         segment
         for segment in catalog.segments.get(episode, ())
         if segment.phase in state_instruction_matrix and segment.frame_start <= frame < segment.frame_stop
+        and (intent is None or intent in state_instruction_matrix[segment.phase])
     ]
+    if not matches:
+        matches = [segment for segment in _sampling_states(
+            catalog, episode, frame, state_instruction_matrix
+        ) if intent is None or intent in state_instruction_matrix[segment.phase]]
     if len(matches) != 1:
         raise ValueError(
             "semantic state-instruction matrix requires exactly one configured state at "
@@ -820,29 +899,7 @@ def apply_semantic_views_to_batch(
     for row, (episode, frame, sample) in enumerate(
         zip(episode_values, frame_values, sample_values, strict=True)
     ):
-        episode_views = catalog.episodes.get(int(episode))
-        views = tuple(
-            view
-            for view in episode_views or ()
-            if view.frame_start is None or view.frame_start <= int(frame) < view.frame_stop
-        )
-        if state_instruction_matrix:
-            state = semantic_state_for_frame(
-                catalog,
-                int(episode),
-                int(frame),
-                state_instruction_matrix,
-            )
-            views = tuple(
-                view
-                for view in views
-                if semantic_view_matches_relation(view, state, state_instruction_matrix)
-            )
-            if not views:
-                raise ValueError(
-                    "semantic state-instruction matrix requires at least one view at "
-                    f"episode={int(episode)}, frame={int(frame)}"
-                )
+        views = semantic_sample_views(catalog, int(episode), int(frame), state_instruction_matrix)
         if not views:
             raise ValueError(
                 "semantic-view sidecar has no enabled state-instruction relation for "
@@ -851,8 +908,7 @@ def apply_semantic_views_to_batch(
         views = tuple(
             view
             for view in views
-            if semantic_view_start_allowed(catalog, view, int(episode), int(frame))
-            and (sampled_intents is None or view.canonical_intent == sampled_intents[row])
+            if sampled_intents is None or view.canonical_intent == sampled_intents[row]
         )
         if not views:
             raise ValueError(

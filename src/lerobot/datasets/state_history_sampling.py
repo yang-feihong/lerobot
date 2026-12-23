@@ -1,4 +1,4 @@
-"""Training-only feedback history sampling; command anchors remain untouched."""
+"""Feedback history sampling for both loss splits; command anchors remain untouched."""
 
 from dataclasses import dataclass
 from random import Random

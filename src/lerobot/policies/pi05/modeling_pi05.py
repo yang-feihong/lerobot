@@ -3223,7 +3223,9 @@ class PI05Policy(PreTrainedPolicy):
             ready.images, ready.image_masks, ready.tokens, ready.token_mask, **kwargs
         )
 
-    def forward(self, batch: dict[str, Tensor], reduction: str = "mean") -> tuple[Tensor, dict]:
+    def forward(
+        self, batch: dict[str, Tensor], reduction: str = "mean", *, training_inputs: bool | None = None
+    ) -> tuple[Tensor, dict]:
         """Run the batch through the model and compute the loss for training.
 
         Args:
@@ -3231,17 +3233,22 @@ class PI05Policy(PreTrainedPolicy):
             reduction: How to reduce the loss. Options:
                 - "mean": Return scalar mean loss (default, backward compatible)
                 - "none": Return per-sample losses of shape (batch_size,) for RA-BC weighting
+            training_inputs: Apply configured training input augmentation during loss validation
+                without changing model mode. None follows self.training; inference APIs ignore this.
         """
+        # Loss validation uses training's configured input distribution while
+        # keeping the network in eval mode. Inference APIs remain unchanged.
+        training_inputs = self.training if training_inputs is None else training_inputs
         # Prepare inputs
         mem_vit_window_num_frames, mem_vit_lengths, mem_vit_memory_mask = self._mem_vit_window_plan(
-            batch, randomize=self.training
+            batch, randomize=training_inputs
         )
         state_window_num_frames, state_history_lengths, state_memory_mask = (
             self._fixed_memory_window_plan(
                 batch,
                 key=OBS_STATE,
                 max_frames=self.config.state_num_frames,
-                randomize=self.training and STATE_TIMES not in batch,
+                randomize=training_inputs and STATE_TIMES not in batch,
             )
             if self.config.state_action_encoding == "continuous"
             else (1, None, None)
@@ -3261,7 +3268,7 @@ class PI05Policy(PreTrainedPolicy):
             img_masks,
             image_memory_masks,
             probability=self.config.image_frame_mask_probability,
-            training=self.training,
+            training=training_inputs,
         )
         flow_actions = self.model._zero_structured_discrete_channels(actions)
         state = self._prepare_state_history(batch, state_window_num_frames)

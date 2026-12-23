@@ -233,6 +233,7 @@ def test_random_state_history_respects_real_padding_and_keeps_current_state():
 def test_state_history_randomization_is_training_only(monkeypatch, entrypoint, training):
     policy = PI05Policy.__new__(PI05Policy)
     torch.nn.Module.__init__(policy)
+    policy.register_parameter("test_device_parameter", torch.nn.Parameter(torch.zeros(())))
     policy.config = SimpleNamespace(state_action_encoding="continuous", state_num_frames=13)
     policy.train(training)
     batch = {OBS_STATE: torch.zeros(2, 13, 4)}
@@ -251,7 +252,12 @@ def test_state_history_randomization_is_training_only(monkeypatch, entrypoint, t
 
     monkeypatch.setattr(policy, "_fixed_memory_window_plan", record_plan)
     monkeypatch.setattr(policy, "_mem_vit_window_plan", lambda *args, **kwargs: (1, None, None))
-    monkeypatch.setattr(policy, "_preprocess_images", stop_after_planning)
+    if entrypoint == "forward":
+        monkeypatch.setattr(policy, "_preprocess_images", stop_after_planning)
+    else:
+        # Inference prepares images before state, unlike the loss forward.
+        monkeypatch.setattr(policy, "_preprocess_images", lambda *a, **kw: ([], [], []))
+        monkeypatch.setattr(policy, "_prepare_state_history", stop_after_planning)
     with pytest.raises(InputsPreparedError):
         getattr(policy, entrypoint)(batch)
     expected = {"key": OBS_STATE, "max_frames": 13}

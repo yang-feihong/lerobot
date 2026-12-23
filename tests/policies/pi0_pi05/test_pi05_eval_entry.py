@@ -10,6 +10,7 @@ from lerobot.utils.constants import ACTION, OBS_LANGUAGE_ATTENTION_MASK, OBS_LAN
 class Core(torch.nn.Module):
     def __init__(self):
         super().__init__()
+        self.register_parameter("test_device_parameter", torch.nn.Parameter(torch.zeros(())))
         self.mode_changes = 0
         self.calls = 0
 
@@ -31,8 +32,12 @@ def test_caller_owned_eval_mode_preserves_outputs_and_conditioning():
         state_action_encoding="discrete",
         mem_vit_enabled=False,
         action_history_enabled=False,
+        max_state_dim=32,
+        max_action_history_dim=32,
         discrete_action_training_mode="continuous_flow",
         action_predict_reset_preset=False,
+        action_feature_names=None,
+        action_gripper_target_true_side="negative",
         output_features={ACTION: SimpleNamespace(shape=(2,))},
     )
     policy._mem_vit_window_plan = lambda *_args, **_kwargs: (1, None, None)

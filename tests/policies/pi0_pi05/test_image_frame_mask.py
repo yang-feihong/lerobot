@@ -89,7 +89,7 @@ def test_config_default_and_serialization(tmp_path):
     assert PreTrainedConfig.from_pretrained(tmp_path).image_frame_mask_probability == 0
 
 
-def test_augmentation_is_wired_only_to_training_loss_forward():
+def test_augmentation_is_wired_only_to_loss_forward_not_inference():
     source = Path(__file__).parents[3] / "src/lerobot/policies/pi05/modeling_pi05.py"
     tree = ast.parse(source.read_text())
     policy = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "PI05Policy")
@@ -100,7 +100,8 @@ def test_augmentation_is_wired_only_to_training_loss_forward():
         for node in ast.walk(method):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "mask_image_frames":
                 owners.append(method.name)
-                assert ast.unparse(next(k.value for k in node.keywords if k.arg == "training")) == "self.training"
+                assert ast.unparse(next(k.value for k in node.keywords if k.arg == "training")) == "training_inputs"
+                assert "training_inputs = self.training if training_inputs is None else training_inputs" in ast.unparse(method)
     assert owners == ["forward"]
 
 

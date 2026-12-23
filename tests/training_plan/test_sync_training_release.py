@@ -5,6 +5,8 @@ import unittest
 import tempfile
 import inspect
 import shutil
+import json
+import subprocess
 from unittest.mock import patch
 
 PLAN = Path(__file__).resolve().parents[2] / "training_plan"
@@ -15,6 +17,103 @@ spec.loader.exec_module(module)
 
 
 class ParallelUploadTests(unittest.TestCase):
+    def test_parallel_reuse_preserves_each_target_and_rejects_existing_corruption(self):
+        program = inspect.getsource(module.main).split('r"""', 1)[1].split('"""', 1)[0]
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            minimal = base / "minimal"
+            video = minimal / "accepted/videos/source.mp4"
+            video.parent.mkdir(parents=True)
+            video.write_bytes(b"shared verified bytes")
+            root = base / "release"
+            identity = {"size": video.stat().st_size, "sha256": module.digest_file(video)}
+            videos = {f"videos/camera-{i % 2}/file-{i}.mp4": identity for i in range(24)}
+            payload = dict(root=str(root), training=str(base / "training"),
+                           reuse_roots=[str(minimal)], videos=videos)
+            for expected_linked, expected_existing in ((24, 0), (0, 24)):
+                result = subprocess.run([sys.executable, "-c", program], input=json.dumps(payload),
+                                        text=True, capture_output=True, check=True)
+                report = json.loads(result.stdout)
+                self.assertEqual(report["linked"], expected_linked)
+                self.assertEqual(report["existing"], expected_existing)
+                self.assertEqual(report["missing"], [])
+                self.assertTrue(all((root / relative).samefile(video) for relative in videos))
+            bad = dict(identity, sha256="0" * 64)
+            payload["videos"] = {relative: bad for relative in videos}
+            result = subprocess.run([sys.executable, "-c", program], input=json.dumps(payload),
+                                    text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Existing destination video differs", result.stderr)
+            self.assertEqual(video.read_bytes(), b"shared verified bytes")
+
+    def test_parallel_receiver_checks_all_assets_and_cleans_partials_only_after_success(self):
+        program = inspect.getsource(module.main).split('r"""', 2)[2].split('"""', 1)[0]
+        for corruption in ("asset", "video", "size", None):
+            with self.subTest(corruption=corruption), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                files, videos = {}, {}
+                for relative, data in (("meta/a.json", b"asset-a"), ("meta/b.json", b"asset-b"),
+                                       *((f"videos/file-{i}.mp4", f"video-{i}".encode()) for i in range(12))):
+                    path = root / relative
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(data)
+                    if relative.endswith(".mp4"):
+                        videos[relative] = dict(size=len(data), sha256=module.digest_file(path))
+                    else:
+                        files[relative] = module.digest_file(path)
+                partials = []
+                for relative in ("meta/a.json", "videos/file-11.mp4"):
+                    target = root / relative
+                    partial = target.parent / ".rsync-partial" / target.name
+                    partial.parent.mkdir(exist_ok=True)
+                    partial.write_bytes(b"old partial")
+                    partials.append(partial)
+                if corruption == "asset":
+                    (root / "meta/b.json").write_bytes(b"changed")
+                elif corruption == "video":
+                    (root / "videos/file-11.mp4").write_bytes(b"broken11")
+                elif corruption == "size":
+                    (root / "videos/file-11.mp4").write_bytes(b"short")
+                result = subprocess.run([sys.executable, "-c", program],
+                                        input=json.dumps(dict(root=str(root), files=files, videos=videos)),
+                                        text=True, capture_output=True)
+                if corruption is None:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(json.loads(result.stdout)["verified"])
+                    self.assertTrue(all(not path.exists() for path in partials))
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertTrue(all(path.exists() for path in partials))
+
+    def test_remote_reuse_links_verified_minimal_video_without_upload(self):
+        # Execute the exact receiver program embedded in main, on a temporary filesystem.
+        program = inspect.getsource(module.main).split('r"""', 1)[1].split('"""', 1)[0]
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            minimal = base / "minimal_simulation"
+            dataset = minimal / "accepted"
+            video = dataset / "videos" / "source.mp4"
+            video.parent.mkdir(parents=True)
+            video.write_bytes(b"accepted video bytes")
+            (minimal / "alias").symlink_to(dataset, target_is_directory=True)
+            root = base / "release_history" / "new"
+            training = base / "training"
+            identity = {"size": video.stat().st_size, "sha256": module.digest_file(video)}
+            payload = dict(root=str(root), training=str(training), reuse_roots=[str(minimal)],
+                           videos={"videos/reindexed.mp4": identity})
+            result = subprocess.run([sys.executable, "-c", program], input=json.dumps(payload),
+                                    text=True, capture_output=True, check=True)
+            report = json.loads(result.stdout)
+            self.assertEqual(report["missing"], [])
+            self.assertEqual(report["linked"], 1)
+            self.assertTrue((root / "videos/reindexed.mp4").samefile(video))
+            # Same byte length is not enough; mismatching SHA must be uploaded.
+            payload["root"] = str(base / "release_history" / "different")
+            payload["videos"]["videos/reindexed.mp4"]["sha256"] = "0" * 64
+            result = subprocess.run([sys.executable, "-c", program], input=json.dumps(payload),
+                                    text=True, capture_output=True, check=True)
+            self.assertEqual(json.loads(result.stdout)["missing"], ["videos/reindexed.mp4"])
+
     def test_sender_avoids_full_video_checksum_prescan_but_forces_selected_files(self):
         text = inspect.getsource(module.main)
         self.assertNotIn('"--checksum"', text)

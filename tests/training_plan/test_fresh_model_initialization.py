@@ -139,6 +139,49 @@ def test_release_pin_is_independent_of_training_supervision_configuration(tmp_pa
         release.resolve_release(tmp_path, {**requested,'recipe':'other'}, pinned_root=root)
 
 
+@pytest.mark.parametrize("saved_prompt_config", [{}, {"continuous_state_memory": False},
+                                                {"continuous_state_memory": True}])
+def test_training_input_audit_uses_restored_prompt_contract(tmp_path, saved_prompt_config):
+    import ast
+
+    from lerobot.datasets.semantic_views import SemanticSegment
+    from lerobot.policies.pi05.processor_pi05 import Pi05PrepareStateTokenizerProcessorStep
+    from lerobot.processor.tokenizer_processor import TokenizerProcessorStep
+    from lerobot.types import TransitionKey
+    from lerobot.utils.constants import OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS
+
+    source = ROOT / "src/lerobot/scripts/lerobot_train.py"
+    branch = next(node for node in ast.walk(ast.parse(source.read_text()))
+                  if isinstance(node, ast.If) and ast.unparse(node.test) ==
+                  "is_main_process and semantic_views is not None and cfg.dataset.semantic_state_instruction_matrix")
+    prompt = Pi05PrepareStateTokenizerProcessorStep(**saved_prompt_config)
+    tokenizer = TokenizerProcessorStep(tokenizer=SimpleNamespace(decode=lambda *args, **kwargs: "decoded"))
+    catalog = SimpleNamespace(segments={0: [SemanticSegment("handle_press", 0, 10)]})
+    matrix = {"handle_press": {"goal_open": {}}}
+    namespace = {
+        "is_main_process": True, "semantic_views": catalog,
+        "cfg": SimpleNamespace(policy=SimpleNamespace(state_action_encoding="continuous"),
+                               dataset=SimpleNamespace(semantic_state_instruction_matrix=matrix),
+                               output_dir=tmp_path),
+        "preprocessor": SimpleNamespace(steps=[prompt, tokenizer]),
+    }
+    exec(compile(ast.Module(body=[branch], type_ignores=[]), str(source), "exec"), namespace)
+    audit = namespace["semantic_input_audit"]
+    expected = saved_prompt_config.get("continuous_state_memory", False)
+    assert audit.continuous_state_memory is expected
+    transition = prompt({TransitionKey.OBSERVATION: {"observation.state": torch.zeros(1, 19)},
+                         TransitionKey.COMPLEMENTARY_DATA: {"task": ["Open the door."]}})
+    text = transition[TransitionKey.COMPLEMENTARY_DATA]["task"]
+    assert (", State:" in text[0]) is (not expected)
+    batch = {"episode_index": torch.tensor([0]), "frame_index": torch.tensor([2]),
+             "semantic_view_name": ["goal_open/active"], "task": text,
+             OBS_LANGUAGE_TOKENS: torch.tensor([[1, 2]]),
+             OBS_LANGUAGE_ATTENTION_MASK: torch.tensor([[1, 1]])}
+    audit.record(batch, ["Open the door."], 150000)
+    evidence = json.loads((tmp_path / "semantic_input_audit.json").read_text())
+    assert evidence["examples"]["handle_press/goal_open"][0]["tokenizer_prompt"] == text[0]
+
+
 def test_actual_tokenized_input_audit_rejects_semantic_keys_and_wrong_cells(tmp_path):
     from lerobot.common.semantic_input_audit import SemanticInputAudit
     from lerobot.datasets.semantic_views import SemanticSegment

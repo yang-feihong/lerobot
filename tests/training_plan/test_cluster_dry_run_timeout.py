@@ -12,6 +12,7 @@ STUBS = r'''
 set -euo pipefail
 CLUSTER_CONTAINER_NAME=probe
 training_jobs_rel=training_plan/jobs.json
+training_env_rel=training_plan/.env
 node_profile() {
     host_data=/data; host_model_data=/data; host_hf_cache=/cache
     host_source=/source; container_user=root; image=mock

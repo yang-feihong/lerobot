@@ -181,7 +181,7 @@ def resolve_random_history_sampling(
     *,
     seed: int,
 ) -> RandomHistorySamplingConfig | None:
-    """Resolve training-only hierarchical MEM image-history sampling."""
+    """Resolve hierarchical MEM image-history sampling shared by both loss splits."""
     if not bool(getattr(cfg, "mem_vit_random_interval_sampling", False)):
         return None
 
@@ -350,47 +350,35 @@ def make_train_eval_datasets(
         cfg.trainable_config, full_dataset.meta, seed=cfg.seed
     )
 
-    train_image_transforms = (
+    split_image_transforms = (
         ImageTransforms(cfg.dataset.image_transforms) if cfg.dataset.image_transforms.enable else None
     )
 
-    train_dataset = LeRobotDataset(
-        cfg.dataset.repo_id,
-        root=cfg.dataset.root,
-        episodes=train_episodes,
-        delta_timestamps=delta_timestamps,
-        image_transforms=train_image_transforms,
-        revision=cfg.dataset.revision,
-        video_backend=cfg.dataset.video_backend,
-        return_uint8=True,
-        tolerance_s=cfg.tolerance_s,
-        image_source=cfg.dataset.image_source,
-        sim_image_manifest=cfg.dataset.sim_image_manifest,
-        sim_image_root=cfg.dataset.sim_image_root,
-        mixed_sim_probability=cfg.dataset.mixed_sim_probability,
-        image_source_seed=cfg.dataset.image_source_seed,
-        random_history_sampling=random_history_sampling,
-        state_history_sampling=resolve_state_history_sampling(
-            cfg.trainable_config, full_dataset.meta, seed=cfg.seed
-        ),
-    )
+    def make_split_dataset(episodes):
+        # Both loss splits share input augmentation and physical-time sampling.
+        return LeRobotDataset(
+            cfg.dataset.repo_id,
+            root=cfg.dataset.root,
+            episodes=episodes,
+            delta_timestamps=delta_timestamps,
+            image_transforms=split_image_transforms,
+            revision=cfg.dataset.revision,
+            video_backend=cfg.dataset.video_backend,
+            return_uint8=True,
+            tolerance_s=cfg.tolerance_s,
+            image_source=cfg.dataset.image_source,
+            sim_image_manifest=cfg.dataset.sim_image_manifest,
+            sim_image_root=cfg.dataset.sim_image_root,
+            mixed_sim_probability=cfg.dataset.mixed_sim_probability,
+            image_source_seed=cfg.dataset.image_source_seed,
+            random_history_sampling=random_history_sampling,
+            state_history_sampling=resolve_state_history_sampling(
+                cfg.trainable_config, full_dataset.meta, seed=cfg.seed
+            ),
+        )
 
-    eval_dataset = LeRobotDataset(
-        cfg.dataset.repo_id,
-        root=cfg.dataset.root,
-        episodes=eval_episodes,
-        delta_timestamps=delta_timestamps,
-        image_transforms=None,
-        revision=cfg.dataset.revision,
-        video_backend=cfg.dataset.video_backend,
-        return_uint8=True,
-        tolerance_s=cfg.tolerance_s,
-        image_source=cfg.dataset.image_source,
-        sim_image_manifest=cfg.dataset.sim_image_manifest,
-        sim_image_root=cfg.dataset.sim_image_root,
-        mixed_sim_probability=cfg.dataset.mixed_sim_probability,
-        image_source_seed=cfg.dataset.image_source_seed,
-    )
+    train_dataset = make_split_dataset(train_episodes)
+    eval_dataset = make_split_dataset(eval_episodes)
 
     if cfg.dataset.use_imagenet_stats:
         for ds in (train_dataset, eval_dataset):

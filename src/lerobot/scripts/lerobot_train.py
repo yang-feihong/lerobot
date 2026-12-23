@@ -42,9 +42,8 @@ from termcolor import colored
 from torch.optim import Optimizer
 from tqdm import tqdm
 
-from lerobot.common.distributed_preprocessing import run_main_process_preprocessing
 from lerobot.common.data_loader import training_worker_context
-from lerobot.common.training_flight_recorder import TrainingFlightRecorder, record_training_stage
+from lerobot.common.distributed_preprocessing import run_main_process_preprocessing
 from lerobot.common.train_utils import (
     gather_fsdp_state_dicts,
     get_step_checkpoint_dir,
@@ -58,6 +57,7 @@ from lerobot.common.train_utils import (
     save_checkpoint,
     update_last_checkpoint,
 )
+from lerobot.common.training_flight_recorder import TrainingFlightRecorder, record_training_stage
 from lerobot.common.wandb_utils import WandBLogger
 from lerobot.configs import JobConfig, parser
 from lerobot.configs.train import TrainPipelineConfig
@@ -77,15 +77,16 @@ from lerobot.datasets.semantic_views import (
     semantic_view_start_allowed,
     with_incomplete_static_start_filter,
     with_semantic_temporal_filter,
+    with_stage_entry_lookback,
 )
 from lerobot.datasets.static_horizon_sampling import build_static_horizon_pool
 from lerobot.envs import close_envs, make_env, make_env_pre_post_processors
 from lerobot.jobs import submit_to_hf
 from lerobot.optim.factory import make_optimizer_and_scheduler
 from lerobot.policies import PreTrainedPolicy, make_policy, make_pre_post_processors
-from lerobot.policies.pi05.ee_reference_contract import command_memory_enabled, command_lookup_frames
 from lerobot.policies.pi05.b2_action_transform import EE_DELTA_VALID_KEY
 from lerobot.policies.pi05.configuration_pi05 import PI05Config
+from lerobot.policies.pi05.ee_reference_contract import command_lookup_frames, command_memory_enabled
 from lerobot.policies.pi05.history_pause import augment_history_pause
 from lerobot.policies.pi05.physical_validation import (
     physical_action_metric_sums,
@@ -94,11 +95,11 @@ from lerobot.policies.pi05.physical_validation import (
 from lerobot.policies.pi05.transformed_action_stats import (
     PI05_TRANSFORMED_ACTION_STATS_NAME,
     assert_transformed_action_stats_equal,
-    restore_immutable_resume_statistics,
-    restore_immutable_initialization_statistics,
     compute_transformed_action_stats,
     is_task_status_schema_extension,
     load_transformed_action_stats,
+    restore_immutable_initialization_statistics,
+    restore_immutable_resume_statistics,
     save_transformed_action_stats,
     transformed_action_schemas_equal,
     transformed_action_stats_ee_valid_count,
@@ -263,10 +264,11 @@ def _physical_eval_groups(
     frame_indices = torch.as_tensor(batch["frame_index"]).reshape(-1).tolist()
     if semantic_views is not None:
         labels = []
+        physical = semantic_views.physical_segments or semantic_views.segments
         for episode, frame in zip(episode_indices, frame_indices, strict=True):
             matches = [
                 segment.phase
-                for segment in semantic_views.segments.get(int(episode), ())
+                for segment in physical.get(int(episode), ())
                 if segment.frame_start <= int(frame) < segment.frame_stop
             ]
             if len(matches) != 1:
@@ -295,7 +297,7 @@ def _select_physical_eval_indices(
     if max_samples <= 0:
         return set()
     relative_indices = (
-        [int(index) for index in eval_ds.indices]
+        [int(index[0] if isinstance(index, tuple) else index) for index in eval_ds.indices]
         if isinstance(eval_ds, torch.utils.data.Subset)
         else list(range(len(eval_dataset)))
     )
@@ -498,6 +500,18 @@ def _wandb_eval_metrics(
     return grouped
 
 
+def compute_policy_loss(policy, batch, *, sample_weights=None, weight_stats=None, **forward_kwargs):
+    """Keep loss reduction identical for train and held-out batches."""
+    if sample_weights is None:
+        return policy.forward(batch, **forward_kwargs)
+    per_sample_loss, output = policy.forward(batch, reduction="none", **forward_kwargs)
+    loss = (per_sample_loss * sample_weights).sum() / (sample_weights.sum() + 1e-6)
+    output = {} if output is None else output
+    for key, value in (weight_stats or {}).items():
+        output[f"sample_weight_{key}"] = value
+    return loss, output
+
+
 def update_policy(
     train_metrics: MetricsTracker,
     policy: PreTrainedPolicy,
@@ -550,25 +564,9 @@ def update_policy(
         record_training_stage("forward")
         # Let accelerator handle mixed precision
         with accelerator.autocast():
-            if sample_weights is not None:
-                # Use per-sample loss for weighted training
-                # Note: Policies supporting sample weighting must implement forward(batch, reduction="none")
-                per_sample_loss, output_dict = policy.forward(batch, reduction="none")
-
-                # Weighted loss: each sample's contribution is scaled by its weight.
-                # We divide by weight sum (not batch size) so that if some weights are zero,
-                # the remaining samples contribute proportionally more, preserving gradient scale.
-                # Weights are pre-normalized to sum to batch_size for stable training dynamics.
-                epsilon = 1e-6
-                loss = (per_sample_loss * sample_weights).sum() / (sample_weights.sum() + epsilon)
-
-                # Log weighting statistics
-                if output_dict is None:
-                    output_dict = {}
-                for key, value in weight_stats.items():
-                    output_dict[f"sample_weight_{key}"] = value
-            else:
-                loss, output_dict = policy.forward(batch)
+            loss, output_dict = compute_policy_loss(
+                policy, batch, sample_weights=sample_weights, weight_stats=weight_stats
+            )
 
             _record_train_loss_contributions(train_metrics, output_dict)
 
@@ -838,6 +836,261 @@ def attach_semantic_view_loss_semantics(batch: dict[str, Any], semantic_names: t
         raise ValueError(f"unknown semantic view in batch: {exc.args[0]}") from exc
     batch["loss_semantic_id"] = torch.tensor(ids, dtype=torch.long)
     batch["loss_semantic_names"] = semantic_names
+
+
+def prepare_semantic_sampling_catalog(catalog, dataset, cfg):
+    """Index identical entry/temporal/static eligibility rules on disjoint splits."""
+    if catalog is None:
+        return None
+    if cfg.dataset.semantic_state_instruction_matrix:
+        catalog = with_stage_entry_lookback(
+            catalog, dataset, phases=cfg.dataset.semantic_state_instruction_matrix
+        )
+    catalog = with_semantic_temporal_filter(catalog, dataset)
+    if cfg.dataset.semantic_exclude_incomplete_static_starts:
+        if not cfg.dataset.semantic_phases:
+            raise ValueError("Incomplete static-start filtering requires dataset.semantic_phases")
+        catalog = with_incomplete_static_start_filter(catalog, dataset)
+    return catalog
+
+
+def make_offline_sampler(cfg, dataset, semantic_views, relation_sampling, capped_train_to, *, is_main_process):
+    """Shared train/validation sampling policy; split membership is the only difference."""
+    active_cfg = cfg.trainable_config
+    mixture_sources = None
+    priority_frame_indices = None
+    priority_fraction = 0.0
+    interior_static_frame_indices = None
+    terminal_static_frame_indices = None
+    interior_static_weight = 1.0
+    terminal_static_weight = 1.0
+    if cfg.motion_balanced_sampling.enabled:
+        if not isinstance(active_cfg, PI05Config):
+            raise ValueError("Motion-balanced sampling currently requires a PI0.5 policy")
+        from lerobot.policies.pi05.b2_action_transform import action_sample_offsets
+
+        offsets = action_sample_offsets(
+            active_cfg.chunk_size,
+            float(dataset.meta.fps),
+            float(active_cfg.control_frequency_hz or dataset.meta.fps),
+        )
+        motion_cfg = cfg.motion_balanced_sampling
+        pool = None
+        if is_main_process:
+            pool = build_motion_priority_pool(
+                dataset,
+                ee_supervision_source=active_cfg.ee_supervision_source,
+                horizon_frames=int(offsets[-1]),
+                translation_threshold_m=motion_cfg.ee_translation_threshold_m,
+                rotation_threshold_rad=motion_cfg.ee_rotation_threshold_rad,
+                gripper_change_threshold=motion_cfg.gripper_change_threshold,
+            )
+        from accelerate.utils import broadcast_object_list
+
+        pool = broadcast_object_list([pool])[0]
+        if pool is None:
+            raise RuntimeError("Failed to broadcast the motion-priority pool")
+        priority_frame_indices = pool.frame_indices
+        priority_fraction = motion_cfg.priority_fraction
+        if is_main_process:
+            logging.info(
+                "Motion priority pool: %d/%d starts (%.2f%%); translation=%d, rotation=%d, "
+                "gripper=%d; epoch mixture=%.1f%% priority",
+                len(pool.frame_indices),
+                pool.total_frames,
+                100.0 * len(pool.frame_indices) / pool.total_frames,
+                pool.translation_frames,
+                pool.rotation_frames,
+                pool.gripper_frames,
+                100.0 * priority_fraction,
+            )
+    if cfg.static_horizon_sampling.enabled and relation_sampling is None:
+        if not isinstance(active_cfg, PI05Config):
+            raise ValueError("Static-horizon sampling currently requires a PI0.5 policy")
+        from lerobot.policies.pi05.b2_action_transform import action_sample_offsets
+
+        offsets = action_sample_offsets(
+            active_cfg.chunk_size,
+            float(dataset.meta.fps),
+            float(active_cfg.control_frequency_hz or dataset.meta.fps),
+        )
+        static_cfg = cfg.static_horizon_sampling
+        static_pool = None
+        if is_main_process:
+            static_pool = build_static_horizon_pool(
+                dataset,
+                horizon_frames=int(offsets[-1]) + 1,
+                b2_tolerance=static_cfg.b2_tolerance,
+                gripper_tolerance=static_cfg.gripper_tolerance,
+            )
+        from accelerate.utils import broadcast_object_list
+
+        static_pool = broadcast_object_list([static_pool])[0]
+        if static_pool is None:
+            raise RuntimeError("Failed to broadcast the static-horizon pools")
+        interior_static_frame_indices = static_pool.interior_frame_indices
+        terminal_static_frame_indices = static_pool.terminal_frame_indices
+        interior_static_weight = static_cfg.interior_weight
+        terminal_static_weight = static_cfg.terminal_weight
+        if is_main_process:
+            logging.info(
+                "Static-horizon sampling: interior=%d/%d weight=%.3f; terminal=%d/%d weight=%.3f",
+                len(static_pool.interior_frame_indices),
+                static_pool.total_frames,
+                interior_static_weight,
+                len(static_pool.terminal_frame_indices),
+                static_pool.total_frames,
+                terminal_static_weight,
+            )
+    # All non-streaming (map-style) datasets use EpisodeAwareSampler.
+    # The order is a pure function of (seed, epoch), so every rank independently produces the
+    # same permutation. accelerate then shards it disjointly across ranks via BatchSamplerShard
+    # without needing a `generator` attribute to synchronize an RNG, and resume is sample-exact.
+    semantic_eligible_frames = None
+    semantic_frame_groups = None
+    semantic_group_weights = None
+    if semantic_views is not None and cfg.dataset.semantic_phases:
+        if cfg.dataset_mixture_sampling.enabled:
+            raise ValueError(
+                "semantic phase sampling supersedes dataset-mixture sampling; encode physical "
+                "source_group in semantic segments and use dataset.semantic_source_weights"
+            )
+        if relation_sampling is not None:
+            semantic_eligible_frames = relation_sampling.eligible_frames
+            semantic_frame_groups = relation_sampling.frame_groups
+            semantic_group_weights = relation_sampling.group_weights
+            semantic_group_names = relation_sampling.names
+        else:
+            (
+                semantic_eligible_frames,
+                semantic_frame_groups,
+                semantic_group_weights,
+                semantic_group_names,
+            ) = semantic_phase_sampling_groups(
+                semantic_views,
+                list(dataset.meta.episodes["dataset_from_index"]),
+                list(dataset.episodes or range(dataset.meta.total_episodes)),
+                phases=cfg.dataset.semantic_phases,
+                phase_weights=cfg.dataset.semantic_phase_weights,
+                source_weights=cfg.dataset.semantic_source_weights,
+                state_instruction_matrix=cfg.dataset.semantic_state_instruction_matrix,
+                view_kind_weights=cfg.dataset.semantic_view_kind_weights,
+            )
+        if is_main_process:
+            logging.info(
+                "Semantic phase sampling: frames=%d groups=%s",
+                len(semantic_eligible_frames),
+                ", ".join(
+                    f"{name}={weight:.1%}"
+                    for name, weight in zip(semantic_group_names, semantic_group_weights, strict=True)
+                ),
+            )
+    if cfg.dataset_mixture_sampling.enabled:
+        mixture_sources = load_dataset_mixture_manifest(
+            cfg.dataset_mixture_sampling.manifest_path,
+            # The manifest is defined in the aggregate dataset's global episode-index
+            # space.  ``dataset.num_episodes`` only counts the post-split training subset;
+            # the sampler below intersects each global source range with that subset.
+            num_episodes=dataset.meta.total_episodes,
+        )
+        if is_main_process:
+            logging.info(
+                "Dataset mixture sampling: %s",
+                ", ".join(f"{source.name}={source.weight:.1%}" for source in mixture_sources),
+            )
+    sampler = EpisodeAwareSampler(
+        dataset.meta.episodes["dataset_from_index"],
+        capped_train_to or dataset.meta.episodes["dataset_to_index"],
+        episode_indices_to_use=dataset.episodes,
+        drop_n_last_frames=getattr(active_cfg, "drop_n_last_frames", 0),
+        shuffle=True,
+        seed=cfg.seed if cfg.seed is not None else 0,
+        absolute_to_relative_idx=dataset.absolute_to_relative_idx,
+        priority_frame_indices=priority_frame_indices,
+        priority_fraction=priority_fraction,
+        interior_static_frame_indices=interior_static_frame_indices,
+        terminal_static_frame_indices=terminal_static_frame_indices,
+        interior_static_weight=interior_static_weight,
+        terminal_static_weight=terminal_static_weight,
+        source_episode_indices=(
+            [source.episode_indices for source in mixture_sources] if mixture_sources else None
+        ),
+        source_weights=([source.weight for source in mixture_sources] if mixture_sources else None),
+        eligible_frame_indices=semantic_eligible_frames,
+        sampling_group_frame_indices=semantic_frame_groups,
+        sampling_group_weights=semantic_group_weights,
+        sampling_group_labels=None if relation_sampling is None else relation_sampling.intents,
+        sampling_group_states=None if relation_sampling is None else relation_sampling.states,
+        sampling_group_frame_weights=None
+        if relation_sampling is None
+        else relation_sampling.frame_weights,
+    )
+    return sampler, mixture_sources
+
+
+def make_semantic_relation_sampling(cfg, dataset, semantic_views, *, is_main_process):
+    """Build the same state/instruction/domain/static-weight plan for either split."""
+    relation_sampling = None
+    if semantic_views is not None and cfg.dataset.semantic_state_instruction_matrix:
+        static_args = {}
+        if cfg.static_horizon_sampling.enabled:
+            from accelerate.utils import broadcast_object_list
+
+            from lerobot.policies.pi05.b2_action_transform import action_sample_offsets
+
+            offsets = action_sample_offsets(
+                cfg.trainable_config.chunk_size,
+                float(dataset.meta.fps),
+                float(cfg.trainable_config.control_frequency_hz or dataset.meta.fps),
+            )
+            pool = (
+                build_static_horizon_pool(
+                    dataset,
+                    horizon_frames=int(offsets[-1]) + 1,
+                    b2_tolerance=cfg.static_horizon_sampling.b2_tolerance,
+                    gripper_tolerance=cfg.static_horizon_sampling.gripper_tolerance,
+                )
+                if is_main_process
+                else None
+            )
+            pool = broadcast_object_list([pool])[0]
+            static_args = {
+                "interior_static_frames": pool.interior_frame_indices,
+                "terminal_static_frames": pool.terminal_frame_indices,
+                "interior_static_weight": cfg.static_horizon_sampling.interior_weight,
+                "terminal_static_weight": cfg.static_horizon_sampling.terminal_weight,
+            }
+        relation_sampling = semantic_relation_sampling_groups(
+            semantic_views,
+            list(dataset.meta.episodes["dataset_from_index"]),
+            list(dataset.episodes or range(dataset.meta.total_episodes)),
+            state_instruction_matrix=cfg.dataset.semantic_state_instruction_matrix,
+            phase_weights=cfg.dataset.semantic_phase_weights,
+            source_weights=cfg.dataset.semantic_source_weights,
+            **static_args,
+            domain_weights=cfg.dataset.semantic_domain_weights,
+            instruction_domain_weights=cfg.dataset.semantic_instruction_domain_weights,
+        )
+    return relation_sampling
+
+
+def validate_loss_sampling_groups(train_plan, eval_plan):
+    """An automatic availability policy must not silently change the eval target."""
+    if train_plan is None and eval_plan is None:
+        return
+    if train_plan is None or eval_plan is None:
+        raise ValueError("Training and validation require the same semantic sampling strategy")
+    expected = dict(zip(train_plan.names, train_plan.group_weights, strict=True))
+    actual = dict(zip(eval_plan.names, eval_plan.group_weights, strict=True))
+    if expected.keys() != actual.keys() or any(
+        not np.isclose(weight, actual[name], rtol=1e-12, atol=1e-12)
+        for name, weight in expected.items()
+    ):
+        raise ValueError(
+            "Held-out recordings cannot represent the training sampling groups/weights; "
+            "add held-out coverage rather than changing recording-hash assignments. "
+            f"train={expected}, validation={actual}"
+        )
 
 
 def select_balanced_eval_indices(
@@ -1452,62 +1705,15 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
     task_variants = (
         {} if semantic_views is not None else load_task_variants(dataset.root, cfg.dataset.task_variants_path)
     )
-    # Validation retains all original inputs; only the training catalog is indexed.
-    eval_semantic_views = semantic_views
-    if semantic_views is not None:
-        semantic_views = with_semantic_temporal_filter(semantic_views, dataset)
-        if eval_dataset is not None:
-            eval_semantic_views = with_semantic_temporal_filter(eval_semantic_views, eval_dataset)
-    if semantic_views is not None and cfg.dataset.semantic_exclude_incomplete_static_starts:
-        if not cfg.dataset.semantic_phases:
-            raise ValueError("Incomplete static-start filtering requires dataset.semantic_phases")
-        semantic_views = with_incomplete_static_start_filter(semantic_views, dataset)
-        logging.info(
-            "Incomplete static-start rule: indexed %d exact-zero B2 + inactive train frames; "
-            "exclude only instruction pairs whose first target is not complete",
-            len(semantic_views.static_first_action_frames),
-        )
-    relation_sampling = None
-    if semantic_views is not None and cfg.dataset.semantic_state_instruction_matrix:
-        static_args = {}
-        if cfg.static_horizon_sampling.enabled:
-            from accelerate.utils import broadcast_object_list
-
-            from lerobot.policies.pi05.b2_action_transform import action_sample_offsets
-
-            offsets = action_sample_offsets(
-                cfg.trainable_config.chunk_size,
-                float(dataset.meta.fps),
-                float(cfg.trainable_config.control_frequency_hz or dataset.meta.fps),
-            )
-            pool = (
-                build_static_horizon_pool(
-                    dataset,
-                    horizon_frames=int(offsets[-1]) + 1,
-                    b2_tolerance=cfg.static_horizon_sampling.b2_tolerance,
-                    gripper_tolerance=cfg.static_horizon_sampling.gripper_tolerance,
-                )
-                if is_main_process
-                else None
-            )
-            pool = broadcast_object_list([pool])[0]
-            static_args = {
-                "interior_static_frames": pool.interior_frame_indices,
-                "terminal_static_frames": pool.terminal_frame_indices,
-                "interior_static_weight": cfg.static_horizon_sampling.interior_weight,
-                "terminal_static_weight": cfg.static_horizon_sampling.terminal_weight,
-            }
-        relation_sampling = semantic_relation_sampling_groups(
-            semantic_views,
-            list(dataset.meta.episodes["dataset_from_index"]),
-            list(dataset.episodes or range(dataset.meta.total_episodes)),
-            state_instruction_matrix=cfg.dataset.semantic_state_instruction_matrix,
-            phase_weights=cfg.dataset.semantic_phase_weights,
-            source_weights=cfg.dataset.semantic_source_weights,
-            **static_args,
-            domain_weights=cfg.dataset.semantic_domain_weights,
-            instruction_domain_weights=cfg.dataset.semantic_instruction_domain_weights,
-        )
+    base_semantic_views = semantic_views
+    semantic_views = prepare_semantic_sampling_catalog(base_semantic_views, dataset, cfg)
+    eval_semantic_views = (
+        prepare_semantic_sampling_catalog(base_semantic_views, eval_dataset, cfg)
+        if eval_dataset is not None and cfg.eval_steps > 0 else None
+    )
+    relation_sampling = make_semantic_relation_sampling(
+        cfg, dataset, semantic_views, is_main_process=is_main_process
+    )
     if semantic_views is not None:
         expected_episodes = set(dataset.episodes or range(dataset.meta.total_episodes))
         missing = expected_episodes - set(semantic_views.episodes)
@@ -1539,6 +1745,11 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
                 else "explicit",
                 "instruction_domain_weights": cfg.dataset.semantic_instruction_domain_weights,
                 "exclude_incomplete_static_starts": cfg.dataset.semantic_exclude_incomplete_static_starts,
+                "stage_entry_lookback": {
+                    "xy_distance_m": 0.5, "yaw_distance_deg": 30,
+                    "starts": {f"{episode}/{phase}": start for (episode, phase), start
+                               in semantic_views.stage_entry_starts.items()},
+                },
                 "sampling_strategy": "state_instruction_cells"
                 if relation_sampling is not None
                 else "physical_frames",
@@ -2037,172 +2248,9 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
     # create dataloader for offline training
     mixture_sources = None
     if not cfg.dataset.streaming:
-        priority_frame_indices = None
-        priority_fraction = 0.0
-        interior_static_frame_indices = None
-        terminal_static_frame_indices = None
-        interior_static_weight = 1.0
-        terminal_static_weight = 1.0
-        if cfg.motion_balanced_sampling.enabled:
-            if not isinstance(active_cfg, PI05Config):
-                raise ValueError("Motion-balanced sampling currently requires a PI0.5 policy")
-            from lerobot.policies.pi05.b2_action_transform import action_sample_offsets
-
-            offsets = action_sample_offsets(
-                active_cfg.chunk_size,
-                float(dataset.meta.fps),
-                float(active_cfg.control_frequency_hz or dataset.meta.fps),
-            )
-            motion_cfg = cfg.motion_balanced_sampling
-            pool = None
-            if is_main_process:
-                pool = build_motion_priority_pool(
-                    dataset,
-                    ee_supervision_source=active_cfg.ee_supervision_source,
-                    horizon_frames=int(offsets[-1]),
-                    translation_threshold_m=motion_cfg.ee_translation_threshold_m,
-                    rotation_threshold_rad=motion_cfg.ee_rotation_threshold_rad,
-                    gripper_change_threshold=motion_cfg.gripper_change_threshold,
-                )
-            from accelerate.utils import broadcast_object_list
-
-            pool = broadcast_object_list([pool])[0]
-            if pool is None:
-                raise RuntimeError("Failed to broadcast the motion-priority pool")
-            priority_frame_indices = pool.frame_indices
-            priority_fraction = motion_cfg.priority_fraction
-            if is_main_process:
-                logging.info(
-                    "Motion priority pool: %d/%d starts (%.2f%%); translation=%d, rotation=%d, "
-                    "gripper=%d; epoch mixture=%.1f%% priority",
-                    len(pool.frame_indices),
-                    pool.total_frames,
-                    100.0 * len(pool.frame_indices) / pool.total_frames,
-                    pool.translation_frames,
-                    pool.rotation_frames,
-                    pool.gripper_frames,
-                    100.0 * priority_fraction,
-                )
-        if cfg.static_horizon_sampling.enabled and relation_sampling is None:
-            if not isinstance(active_cfg, PI05Config):
-                raise ValueError("Static-horizon sampling currently requires a PI0.5 policy")
-            from lerobot.policies.pi05.b2_action_transform import action_sample_offsets
-
-            offsets = action_sample_offsets(
-                active_cfg.chunk_size,
-                float(dataset.meta.fps),
-                float(active_cfg.control_frequency_hz or dataset.meta.fps),
-            )
-            static_cfg = cfg.static_horizon_sampling
-            static_pool = None
-            if is_main_process:
-                static_pool = build_static_horizon_pool(
-                    dataset,
-                    horizon_frames=int(offsets[-1]) + 1,
-                    b2_tolerance=static_cfg.b2_tolerance,
-                    gripper_tolerance=static_cfg.gripper_tolerance,
-                )
-            from accelerate.utils import broadcast_object_list
-
-            static_pool = broadcast_object_list([static_pool])[0]
-            if static_pool is None:
-                raise RuntimeError("Failed to broadcast the static-horizon pools")
-            interior_static_frame_indices = static_pool.interior_frame_indices
-            terminal_static_frame_indices = static_pool.terminal_frame_indices
-            interior_static_weight = static_cfg.interior_weight
-            terminal_static_weight = static_cfg.terminal_weight
-            if is_main_process:
-                logging.info(
-                    "Static-horizon sampling: interior=%d/%d weight=%.3f; terminal=%d/%d weight=%.3f",
-                    len(static_pool.interior_frame_indices),
-                    static_pool.total_frames,
-                    interior_static_weight,
-                    len(static_pool.terminal_frame_indices),
-                    static_pool.total_frames,
-                    terminal_static_weight,
-                )
-        # All non-streaming (map-style) datasets use EpisodeAwareSampler.
-        # The order is a pure function of (seed, epoch), so every rank independently produces the
-        # same permutation. accelerate then shards it disjointly across ranks via BatchSamplerShard
-        # without needing a `generator` attribute to synchronize an RNG, and resume is sample-exact.
         shuffle = False
-        semantic_eligible_frames = None
-        semantic_frame_groups = None
-        semantic_group_weights = None
-        if semantic_views is not None and cfg.dataset.semantic_phases:
-            if cfg.dataset_mixture_sampling.enabled:
-                raise ValueError(
-                    "semantic phase sampling supersedes dataset-mixture sampling; encode physical "
-                    "source_group in semantic segments and use dataset.semantic_source_weights"
-                )
-            if relation_sampling is not None:
-                semantic_eligible_frames = relation_sampling.eligible_frames
-                semantic_frame_groups = relation_sampling.frame_groups
-                semantic_group_weights = relation_sampling.group_weights
-                semantic_group_names = relation_sampling.names
-            else:
-                (
-                    semantic_eligible_frames,
-                    semantic_frame_groups,
-                    semantic_group_weights,
-                    semantic_group_names,
-                ) = semantic_phase_sampling_groups(
-                    semantic_views,
-                    list(dataset.meta.episodes["dataset_from_index"]),
-                    list(dataset.episodes or range(dataset.meta.total_episodes)),
-                    phases=cfg.dataset.semantic_phases,
-                    phase_weights=cfg.dataset.semantic_phase_weights,
-                    source_weights=cfg.dataset.semantic_source_weights,
-                    state_instruction_matrix=cfg.dataset.semantic_state_instruction_matrix,
-                    view_kind_weights=cfg.dataset.semantic_view_kind_weights,
-                )
-            if is_main_process:
-                logging.info(
-                    "Semantic phase sampling: frames=%d groups=%s",
-                    len(semantic_eligible_frames),
-                    ", ".join(
-                        f"{name}={weight:.1%}"
-                        for name, weight in zip(semantic_group_names, semantic_group_weights, strict=True)
-                    ),
-                )
-        if cfg.dataset_mixture_sampling.enabled:
-            mixture_sources = load_dataset_mixture_manifest(
-                cfg.dataset_mixture_sampling.manifest_path,
-                # The manifest is defined in the aggregate dataset's global episode-index
-                # space.  ``dataset.num_episodes`` only counts the post-split training subset;
-                # the sampler below intersects each global source range with that subset.
-                num_episodes=dataset.meta.total_episodes,
-            )
-            if is_main_process:
-                logging.info(
-                    "Dataset mixture sampling: %s",
-                    ", ".join(f"{source.name}={source.weight:.1%}" for source in mixture_sources),
-                )
-        sampler = EpisodeAwareSampler(
-            dataset.meta.episodes["dataset_from_index"],
-            capped_train_to or dataset.meta.episodes["dataset_to_index"],
-            episode_indices_to_use=dataset.episodes,
-            drop_n_last_frames=getattr(active_cfg, "drop_n_last_frames", 0),
-            shuffle=True,
-            seed=cfg.seed if cfg.seed is not None else 0,
-            absolute_to_relative_idx=dataset.absolute_to_relative_idx,
-            priority_frame_indices=priority_frame_indices,
-            priority_fraction=priority_fraction,
-            interior_static_frame_indices=interior_static_frame_indices,
-            terminal_static_frame_indices=terminal_static_frame_indices,
-            interior_static_weight=interior_static_weight,
-            terminal_static_weight=terminal_static_weight,
-            source_episode_indices=(
-                [source.episode_indices for source in mixture_sources] if mixture_sources else None
-            ),
-            source_weights=([source.weight for source in mixture_sources] if mixture_sources else None),
-            eligible_frame_indices=semantic_eligible_frames,
-            sampling_group_frame_indices=semantic_frame_groups,
-            sampling_group_weights=semantic_group_weights,
-            sampling_group_labels=None if relation_sampling is None else relation_sampling.intents,
-            sampling_group_frame_weights=None
-            if relation_sampling is None
-            else relation_sampling.frame_weights,
+        sampler, mixture_sources = make_offline_sampler(
+            cfg, dataset, semantic_views, relation_sampling, capped_train_to, is_main_process=is_main_process
         )
         if cfg.resume and step > 0:
             # The resume offset depends on the (num_processes, batch_size) that produced `step`, so
@@ -2258,9 +2306,13 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
 
     physical_eval_group_names: tuple[str, ...]
     if semantic_views is not None:
-        physical_eval_group_names = tuple(cfg.dataset.semantic_phases) or tuple(
+        # Entry lookback can legitimately validate frames in the predecessor
+        # stage. Preserve its physical label rather than relabeling completion.
+        physical_eval_group_names = tuple(
             dict.fromkeys(
-                segment.phase for segments in semantic_views.segments.values() for segment in segments
+                segment.phase
+                for segments in (semantic_views.physical_segments or semantic_views.segments).values()
+                for segment in segments
             )
         )
     else:
@@ -2287,62 +2339,45 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
     # Build eval dataloader if a held-out split exists
     eval_dataloader = None
     physical_eval_selected_indices: set[int] = set()
-    if eval_dataset is not None:
+    if eval_dataset is not None and cfg.eval_steps > 0:
         eval_ds = eval_dataset
         eval_completion_sampling = (
             None
             if semantic_views is not None
             else resolve_task_complete_sampling(eval_dataset, cfg.trainable_config)
         )
-        eligible_eval_indices = None
-        if semantic_views is not None and cfg.dataset.semantic_phases:
-            semantic_eval_frames, _, _, _ = semantic_phase_sampling_groups(
-                eval_semantic_views,
-                list(eval_dataset.meta.episodes["dataset_from_index"]),
-                list(eval_dataset.episodes or range(eval_dataset.meta.total_episodes)),
-                phases=cfg.dataset.semantic_phases,
-                phase_weights=cfg.dataset.semantic_phase_weights,
-                source_weights=cfg.dataset.semantic_source_weights,
-            )
-            eligible_eval_indices = EpisodeAwareSampler(
-                eval_dataset.meta.episodes["dataset_from_index"],
-                eval_dataset.meta.episodes["dataset_to_index"],
-                episode_indices_to_use=eval_dataset.episodes,
-                absolute_to_relative_idx=eval_dataset.absolute_to_relative_idx,
-                eligible_frame_indices=semantic_eval_frames,
-            ).indices
-        elif eval_completion_sampling is not None:
-            eligible_eval_indices = EpisodeAwareSampler(
-                eval_dataset.meta.episodes["dataset_from_index"],
-                eval_completion_sampling[0],
-                episode_indices_to_use=eval_dataset.episodes,
-                absolute_to_relative_idx=eval_dataset.absolute_to_relative_idx,
-            ).indices
-        if cfg.max_eval_samples > 0 and hasattr(eval_dataset, "hf_dataset"):
-            task_arr = eval_dataset.hf_dataset.data.column("task_index").to_numpy()
-            source_arr = None
-            source_weights = None
-            if semantic_sources:
-                episode_arr = eval_dataset.hf_dataset.data.column("episode_index").to_numpy()
-                source_by_episode = np.full(eval_dataset.meta.total_episodes, -1, dtype=np.int64)
-                for source_index, source in enumerate(semantic_sources):
-                    source_by_episode[source.episode_start : source.episode_stop] = source_index
-                source_arr = source_by_episode[episode_arr]
-                if bool((source_arr < 0).any()):
-                    raise ValueError("Dataset mixture sources do not cover every validation episode")
-                source_weights = {
-                    source_index: source.weight for source_index, source in enumerate(semantic_sources)
-                }
-            selected = select_balanced_eval_indices(
-                task_arr,
-                cfg.max_eval_samples,
-                eligible_indices=eligible_eval_indices,
-                source_indices=source_arr,
-                source_weights=source_weights,
-            )
-            eval_ds = torch.utils.data.Subset(eval_dataset, selected)
-        elif eligible_eval_indices is not None:
-            eval_ds = torch.utils.data.Subset(eval_dataset, eligible_eval_indices)
+        eval_relation_sampling = make_semantic_relation_sampling(
+            cfg, eval_dataset, eval_semantic_views, is_main_process=is_main_process
+        )
+        validate_loss_sampling_groups(relation_sampling, eval_relation_sampling)
+        eval_sampler, _ = make_offline_sampler(
+            cfg, eval_dataset, eval_semantic_views, eval_relation_sampling,
+            None if eval_completion_sampling is None else eval_completion_sampling[0],
+            is_main_process=is_main_process,
+        )
+        selected = eval_sampler.fixed_eval_indices(
+            cfg.max_eval_samples, seed=cfg.seed if cfg.seed is not None else 0
+        )
+        eval_ds = torch.utils.data.Subset(eval_dataset, selected)
+        if is_main_process:
+            (cfg.output_dir / "validation_sampling.json").write_text(json.dumps({
+                "format": "lerobot.validation_sampling", "version": 1,
+                "policy": "shared_training_sampler_v1", "samples": len(selected),
+                "seed": cfg.seed, "indices": selected,
+                "groups": [] if eval_relation_sampling is None else [
+                    {"name": name, "weight": weight, "eligible_pairs": len(frames)}
+                    for name, weight, frames in zip(
+                        eval_relation_sampling.names, eval_relation_sampling.group_weights,
+                        eval_relation_sampling.frame_groups, strict=True,
+                    )
+                ],
+                "stage_entry_starts": {} if eval_semantic_views is None else {
+                    f"{episode}/{phase}": start for (episode, phase), start
+                    in eval_semantic_views.stage_entry_starts.items()
+                },
+                "training_input_augmentation": True,
+            }, indent=2) + "\n")
+            logging.info("Validation: %d fixed samples drawn using the shared training sampling policy", len(selected))
 
         if (
             cfg.physical_eval_samples > 0
@@ -2353,7 +2388,7 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
                 eval_dataset,
                 eval_ds,
                 max_samples=cfg.physical_eval_samples,
-                semantic_views=semantic_views,
+                semantic_views=eval_semantic_views,
                 episode_semantic_lookup=episode_semantic_lookup,
                 semantic_names=semantic_names,
             )
@@ -2470,14 +2505,21 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
     semantic_input_audit = None
     if is_main_process and semantic_views is not None and cfg.dataset.semantic_state_instruction_matrix:
         from lerobot.common.semantic_input_audit import SemanticInputAudit
+        from lerobot.policies.pi05.processor_pi05 import Pi05PrepareStateTokenizerProcessorStep
         from lerobot.processor.tokenizer_processor import TokenizerProcessorStep
         tokenizers = [processor.input_tokenizer for processor in preprocessor.steps if isinstance(processor, TokenizerProcessorStep)]
         if len(tokenizers) != 1:
             raise ValueError("Semantic input audit requires one tokenizer")
+        prompt_steps = [processor for processor in preprocessor.steps
+                        if isinstance(processor, Pi05PrepareStateTokenizerProcessorStep)]
+        if len(prompt_steps) != 1:
+            raise ValueError("Semantic input audit requires one PI05 prompt processor")
         semantic_input_audit = SemanticInputAudit(
             semantic_views, cfg.dataset.semantic_state_instruction_matrix, tokenizers[0],
             cfg.output_dir / "semantic_input_audit.json",
-            continuous_state_memory=cfg.policy.state_action_encoding == "continuous",
+            # Historical continuous-MEM checkpoints may still tokenize state.
+            # Audit the restored processor contract, not the architecture alone.
+            continuous_state_memory=prompt_steps[0].continuous_state_memory,
         )
 
     for _ in range(step, cfg.steps):
@@ -2600,19 +2642,21 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
             }
             physical_sample_counts = dict.fromkeys(physical_eval_group_names, 0)
             physical_batch_index = 0
-            with torch.no_grad(), accelerator.autocast():
+            rng_devices = [device] if device.type == "cuda" else []
+            # Stochastic input validation must not change the next training draw.
+            with torch.random.fork_rng(devices=rng_devices), torch.no_grad(), accelerator.autocast():
+                eval_seed = int(cfg.seed or 0) + accelerator.process_index
+                torch.random.default_generator.manual_seed(eval_seed)
+                if device.type == "cuda":
+                    torch.cuda.default_generators[device.index or 0].manual_seed(eval_seed)
                 for eval_batch in eval_dataloader:
                     for cam_key in dataset.meta.camera_keys:
                         if cam_key in eval_batch and eval_batch[cam_key].dtype == torch.uint8:
                             eval_batch[cam_key] = eval_batch[cam_key].to(dtype=torch.float32) / 255.0
-                    if cfg.dataset.eval_task_variant:
-                        apply_task_variants_to_batch(
-                            eval_batch,
-                            task_variants,
-                            step=step,
-                            seed=cfg.seed,
-                            randomize=False,
-                        )
+                    apply_task_variants_to_batch(
+                        eval_batch, task_variants, step=0, seed=cfg.seed,
+                        randomize=cfg.dataset.random_task_variant,
+                    )
                     if semantic_views is not None:
                         apply_semantic_views_to_batch(
                             eval_batch,
@@ -2621,7 +2665,7 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
                             # covering every enabled intent without changing across eval steps.
                             step=0,
                             seed=cfg.seed if cfg.seed is not None else 0,
-                            randomize=True,
+                            randomize=cfg.dataset.random_semantic_view,
                             view_kind_weights=cfg.dataset.semantic_view_kind_weights,
                             state_instruction_matrix=cfg.dataset.semantic_state_instruction_matrix,
                             action_history_length=(command_lookup_frames(cfg.policy)
@@ -2630,7 +2674,7 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
                     physical_groups = (
                         _physical_eval_groups(
                             eval_batch,
-                            semantic_views=semantic_views,
+                            semantic_views=eval_semantic_views,
                             episode_semantic_lookup=episode_semantic_lookup,
                             semantic_names=semantic_names,
                         )
@@ -2644,6 +2688,8 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
                     )
                     if history_reset_targets:
                         reset_presets.attach_history(eval_batch, cfg.policy)
+                    if isinstance(cfg.policy, PI05Config) and cfg.policy.history_pause_max_steps > 0:
+                        eval_batch = augment_history_pause(eval_batch, cfg.policy)
                     eval_batch = preprocessor(eval_batch)
                     if reset_presets is not None and cfg.policy.action_predict_reset_preset:
                         reset_presets.attach(
@@ -2654,7 +2700,14 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
                         attach_semantic_view_loss_semantics(eval_batch, semantic_views.semantic_names)
                     else:
                         attach_loss_semantics(eval_batch, episode_semantic_lookup, semantic_names)
-                    loss, eval_output = policy.forward(eval_batch)
+                    eval_weights, eval_weight_stats = (
+                        (None, None) if sample_weighter is None
+                        else sample_weighter.compute_batch_weights(eval_batch)
+                    )
+                    loss, eval_output = compute_policy_loss(
+                        policy, eval_batch, sample_weights=eval_weights, weight_stats=eval_weight_stats,
+                        **({"training_inputs": True} if isinstance(active_cfg, PI05Config) else {}),
+                    )
                     eval_loss_sum += loss.item()
                     n_eval_batches += 1
                     for key, value in (eval_output or {}).items():
@@ -2877,6 +2930,10 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
                     if dataset_split_manifest is not None:
                         (checkpoint_dir / PRETRAINED_MODEL_DIR / "dataset_split.json").write_text(
                             json.dumps(dataset_split_manifest, indent=2) + "\n"
+                        )
+                    if eval_dataloader is not None:
+                        (checkpoint_dir / PRETRAINED_MODEL_DIR / "validation_sampling.json").write_bytes(
+                            (cfg.output_dir / "validation_sampling.json").read_bytes()
                         )
                     if reset_presets is not None:
                         (checkpoint_dir / PRETRAINED_MODEL_DIR / PRESET_SIDECAR).write_bytes(

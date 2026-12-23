@@ -7,6 +7,12 @@ env_file="${ENV_FILE:-${plan_dir}/.env}"
 lock_file="${plan_dir}/artifacts.lock"
 training_jobs_file="${TRAINING_JOBS_FILE:-${plan_dir}/training_jobs.json}"
 [[ -f "${env_file}" ]] || { echo "Missing ${env_file}" >&2; exit 1; }
+env_file="$(readlink -f "${env_file}")"
+[[ "$(dirname "${env_file}")" == "${plan_dir}" ]] || {
+  echo "ENV_FILE must be a maintained environment under ${plan_dir}." >&2
+  exit 2
+}
+training_env_rel="training_plan/$(basename "${env_file}")"
 [[ -f "${lock_file}" ]] || { echo "Missing ${lock_file}" >&2; exit 1; }
 [[ -f "${training_jobs_file}" ]] || { echo "Missing ${training_jobs_file}" >&2; exit 1; }
 training_jobs_file="$(readlink -f "${training_jobs_file}")"
@@ -244,7 +250,7 @@ snapshot_file_list() {
       training_plan/prepare_dataset.py training_plan/prepare_dataset.sh \
       training_plan/sync_training_release.py training_plan/wandb_proxy.py \
       training_plan/cuda_recovery.py \
-      training_plan/training_jobs.json "${training_jobs_rel}"
+      training_plan/training_jobs.json "${training_jobs_rel}" "${training_env_rel:-training_plan/.env}"
   } | sort -zu
 }
 
@@ -593,11 +599,11 @@ run_task_container() {
     prepare_resume_io "${node}" "${checkpoint}"
   fi
   if [[ "${mode}" == start ]]; then
-    printf -v command_q '%q ' env "TRAINING_JOBS_FILE=${code}/${training_jobs_rel}" bash "${code}/training_plan/launch.sh" start "${task}" "${gpu}" "${port}"
+    printf -v command_q '%q ' env "ENV_FILE=${code}/${training_env_rel}" "TRAINING_JOBS_FILE=${code}/${training_jobs_rel}" bash "${code}/training_plan/launch.sh" start "${task}" "${gpu}" "${port}"
   elif [[ "${mode}" == fork ]]; then
-    printf -v command_q '%q ' env "TRAINING_JOBS_FILE=${code}/${training_jobs_rel}" bash "${code}/training_plan/launch.sh" fork "${task}" "${gpu}" "${checkpoint}" "${port}"
+    printf -v command_q '%q ' env "ENV_FILE=${code}/${training_env_rel}" "TRAINING_JOBS_FILE=${code}/${training_jobs_rel}" bash "${code}/training_plan/launch.sh" fork "${task}" "${gpu}" "${checkpoint}" "${port}"
   else
-    printf -v command_q '%q ' env "TRAINING_JOBS_FILE=${code}/${training_jobs_rel}" bash "${code}/training_plan/launch.sh" resume "${task}" "${gpu}" "${checkpoint}" "${port}"
+    printf -v command_q '%q ' env "ENV_FILE=${code}/${training_env_rel}" "TRAINING_JOBS_FILE=${code}/${training_jobs_rel}" bash "${code}/training_plan/launch.sh" resume "${task}" "${gpu}" "${checkpoint}" "${port}"
   fi
   ssh_node "${node}" "mkdir -p '${host_model_data}/models/trained/pi05'; docker run -d --name '${name}' ${proxy_args} --user '${container_user}' --gpus all --ipc=host --shm-size=64g --stop-timeout=120 -v '${host_data}:/data:rw' -v '${host_hf_cache}:/data/lerobot/cache/huggingface:rw' ${model_mount} -v '${host_source}:/workspace/source:rw' -w '${code}' -e NVIDIA_DISABLE_REQUIRE=1 -e NVIDIA_REQUIRE_CUDA= -e LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64 -e PYTHONPATH='${code}/src' -e UV_PROJECT_ENVIRONMENT=/lerobot/.venv -e VIRTUAL_ENV=/lerobot/.venv -e LEROBOT_RUNTIME_BIN=/lerobot/.venv/bin -e LEROBOT_TRAIN_FOREGROUND=true -e PATH=/lerobot/.venv/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin -e HF_HOME=/data/lerobot/cache/huggingface -e HF_HUB_OFFLINE=1 -e HOME=/data/lerobot/home -e TZ=Asia/Shanghai '${image}' ${command_q} >/dev/null"
   ensure_wandb_uploader "${node}" "${code}" "${proxy_args/--network host/}" || echo "W&B backfill container unavailable; local records are retained." >&2
@@ -624,11 +630,11 @@ run_task_dry_run() {
   fi
   if [[ "${mode}" == start ]]; then
     target_steps="$(task_target_steps "${task}")"
-    printf -v command_q '%q ' env "TRAINING_JOBS_FILE=${code}/${training_jobs_rel}" bash "${code}/training_plan/launch.sh" dry-run "${task}" "${gpu}" "${port}"
+    printf -v command_q '%q ' env "ENV_FILE=${code}/${training_env_rel}" "TRAINING_JOBS_FILE=${code}/${training_jobs_rel}" bash "${code}/training_plan/launch.sh" dry-run "${task}" "${gpu}" "${port}"
   elif [[ "${mode}" == fork ]]; then
-    printf -v command_q '%q ' env "TRAINING_JOBS_FILE=${code}/${training_jobs_rel}" bash "${code}/training_plan/launch.sh" fork-dry-run "${task}" "${gpu}" "${checkpoint}" "${port}"
+    printf -v command_q '%q ' env "ENV_FILE=${code}/${training_env_rel}" "TRAINING_JOBS_FILE=${code}/${training_jobs_rel}" bash "${code}/training_plan/launch.sh" fork-dry-run "${task}" "${gpu}" "${checkpoint}" "${port}"
   else
-    printf -v command_q '%q ' env "TRAINING_JOBS_FILE=${code}/${training_jobs_rel}" bash "${code}/training_plan/launch.sh" resume-dry-run "${task}" "${gpu}" "${checkpoint}" "${port}"
+    printf -v command_q '%q ' env "ENV_FILE=${code}/${training_env_rel}" "TRAINING_JOBS_FILE=${code}/${training_jobs_rel}" bash "${code}/training_plan/launch.sh" resume-dry-run "${task}" "${gpu}" "${checkpoint}" "${port}"
   fi
   command_q="/lerobot/.venv/bin/python -c 'import lerobot.scripts.lerobot_train' && ${command_q}"
   # Mizar's frontend does not relay stdout from foreground docker run. Launch a

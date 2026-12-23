@@ -3,7 +3,7 @@ import argparse
 import json
 from pathlib import Path
 
-from dataset_release import read, resolve_release, verify_release
+from dataset_release import RECEIPT, read, resolve_release
 from semantic_plan import load_plan, resolve_task, selected_matrix, state_weights, task_namespaces, validate_sidecar
 
 
@@ -49,7 +49,7 @@ def main():
     if args.datasets_root is None:
         parser.error("--datasets-root required for resolution")
     root=resolve(args.datasets_root,payload,args.task,args.checkpoint)
-    receipt=verify_release(root)
+    receipt=read(root/RECEIPT)
     if args.format_lines:
         print(root)
         print(root/"meta/semantic_views.json")

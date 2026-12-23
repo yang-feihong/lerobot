@@ -347,7 +347,8 @@ class TrainPipelineConfig(HubMixin):
     log_freq: int = 200
     # Compute eval loss on held-out episodes every N steps (0 = disabled). Requires eval_split > 0.
     eval_steps: int = 0
-    # Cap on total eval samples, split uniformly across tasks (0 = use all held-out data).
+    # Eval budget drawn from the training sampling policy on held-out recordings
+    # (0 = an epoch-sized draw with the same weights, not natural frame mixing).
     max_eval_samples: int = 0
     # Run full action sampling and report unnormalized physical trajectory metrics on at most this
     # many validation observations (0 = disabled). Samples are divided evenly across phases/ranks.
