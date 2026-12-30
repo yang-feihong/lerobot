@@ -316,8 +316,9 @@ def test_missing_blocked_schema_flag_is_backward_compatible_with_false() -> None
 @pytest.mark.parametrize("z1_representation", ["ee_delta", "ee_state_delta"])
 @pytest.mark.parametrize("filtered", [False, True])
 @pytest.mark.parametrize("model_frame", [None, "legacy", "physical"])
+@pytest.mark.parametrize("intervention", [False, True])
 def test_transformed_stats_support_all_formal_representation_pairs(
-    tmp_path, b2_representation: str, z1_representation: str, filtered: bool, model_frame
+    tmp_path, b2_representation: str, z1_representation: str, filtered: bool, model_frame, intervention
 ) -> None:
     frames = 8
     canonical = np.zeros((frames, 16), dtype=np.float32)
@@ -422,12 +423,27 @@ def test_transformed_stats_support_all_formal_representation_pairs(
                 }
             },
         }
+    if intervention:
+        import json
+        from dataclasses import replace
+        from lerobot.action_supervision import CONTRACT, SIDECAR, load_action_supervision
+        (tmp_path/'meta').mkdir(exist_ok=True)
+        (tmp_path/'meta/info.json').write_text(json.dumps(dict(total_episodes=1,action_supervision=CONTRACT)))
+        (tmp_path/SIDECAR).write_text(json.dumps(dict(contract=CONTRACT,episodes={'0':dict(
+            recording_id='synthetic',frames=frames,expert_ranges=[[0,3],[5,8]])})))
+        if filtered:
+            kwargs['semantic_views']=replace(kwargs['semantic_views'],action_supervision=load_action_supervision(tmp_path))
     baseline = compute_transformed_action_stats(dataset, config, **kwargs)
+    if intervention:
+        # Change only model commands; no transformed action statistic may move.
+        changed = stored.copy();changed[3:5, :3] = 999
+        dataset.hf_dataset = Dataset.from_dict({ACTION:changed.tolist(),OBS_STATE:state.tolist(),
+            'episode_index':[0]*frames,'frame_index':list(range(frames))})
     if model_frame is not None:
         import json
         from lerobot.datasets.ee_frame_adapter import EpisodeEEFrameAdapter
         from lerobot.utils.ee_frames import EE_FRAME_CONTRACT
-        (tmp_path / "meta").mkdir()
+        (tmp_path / "meta").mkdir(exist_ok=True)
         (tmp_path / "diagnostics").mkdir()
         (tmp_path / "meta/ee_frames.json").write_text(json.dumps({
             "version": 1, "ee_frame_contract": EE_FRAME_CONTRACT, "recordings": {"synthetic": "legacy"}}))
@@ -439,7 +455,7 @@ def test_transformed_stats_support_all_formal_representation_pairs(
     payload = compute_transformed_action_stats(dataset, config, **kwargs)
     for metric in baseline["stats"][ACTION]:
         np.testing.assert_allclose(payload["stats"][ACTION][metric], baseline["stats"][ACTION][metric], atol=1e-6)
-    if filtered:
+    if filtered and not intervention:
         expected = 6
         if b2_representation == "pose_delta" or z1_representation == "ee_state_delta":
             expected = (

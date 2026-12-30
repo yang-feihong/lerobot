@@ -250,6 +250,11 @@ def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | MultiLeRobotDatas
                 state_history_sampling=state_history_sampling,
             )
         else:
+            from lerobot.action_supervision import load_action_supervision
+
+            if (ds_meta.info.action_supervision is not None
+                    or (cfg.dataset.root is not None and load_action_supervision(cfg.dataset.root))):
+                raise ValueError('Expert intervention masks require the existing map-style dataset reader, not streaming')
             if random_history_sampling is not None or state_history_sampling is not None:
                 raise ValueError("Random image/state history intervals are not supported by streaming datasets")
             dataset = StreamingLeRobotDataset(
@@ -277,6 +282,8 @@ def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | MultiLeRobotDatas
             f"{pformat(dataset.repo_id_to_index, indent=2)}"
         )
 
+    if not cfg.dataset.streaming and dataset.reader.action_supervision and cfg.trainable_config.type != 'pi05':
+        raise ValueError('Expert intervention supervision currently requires the mask-aware PI05 policy')
     if cfg.dataset.use_imagenet_stats:
         for key in dataset.meta.camera_keys:
             if key in dataset.meta.depth_keys:

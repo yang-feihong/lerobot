@@ -17,6 +17,94 @@ from lerobot.policies.pi05.b2_action_transform import TASK_BLOCKED_KEY
 from lerobot.utils.constants import ACTION
 
 
+def _intervention_phase_catalog(tmp_path):
+    from lerobot.action_supervision import CONTRACT, SIDECAR
+    root=tmp_path/'dataset';meta=root/'meta';meta.mkdir(parents=True)
+    (meta/'info.json').write_text(json.dumps(dict(total_episodes=1,action_supervision=CONTRACT)))
+    (root/SIDECAR).write_text(json.dumps(dict(contract=CONTRACT,episodes={'0':dict(
+        recording_id='/raw/rollout',frames=100,expert_ranges=[[10,40],[61,100]])})))
+    segments=[dict(segment_id=f'phase_{i}',expert_run_id=run,phase=phase,
+        frame_start=start,frame_stop=stop,source_group='door')
+        for i,(run,phase,start,stop) in enumerate([
+            (0,'traversal',10,40),(1,'handle_press',61,80),(1,'traversal',80,100)])]
+    boundaries=dict(episodes={'0':dict(num_frames=100,phases={},phase_segments=segments,
+        context_frame_ranges=[[0,100]])})
+    (meta/'stage_boundaries.json').write_text(json.dumps(boundaries))
+    payload=dict(format='lerobot.semantic_views',version=1,
+        intents={'open':dict(canonical_intent='goal_open',instructions=['Open the door.']),
+                 'enter':dict(canonical_intent='goal_enter',instructions=['Enter the room.'])},
+        episodes={'0':dict(source_path='/raw/rollout',
+            segments=[{k:s[k] for k in ('phase','frame_start','frame_stop','source_group')} for s in segments],
+            views=[dict(intent_id=intent,status='active',action_supervision='demonstrated',
+                        frame_start=start,frame_stop=stop)
+                   for intent,start,stop in [('enter',10,40),('open',61,80),('enter',80,100)]])})
+    path=meta/'semantic_views.json';path.write_text(json.dumps(payload))
+    return path,payload
+
+
+def test_intervention_exact_phase_visits_regress_without_losing_model_context(tmp_path):
+    from types import SimpleNamespace
+    from lerobot.datasets.semantic_views import semantic_state_for_frame,with_semantic_temporal_filter
+    path,_=_intervention_phase_catalog(tmp_path)
+    catalog=load_semantic_views(path)
+    matrix={'traversal':{'goal_enter':{}},'handle_press':{'goal_open':{}}}
+    assert semantic_state_for_frame(catalog,0,20,matrix).phase=='traversal'
+    assert semantic_state_for_frame(catalog,0,65,matrix).phase=='handle_press'
+    with pytest.raises(ValueError,match='exactly one'):
+        semantic_state_for_frame(catalog,0,50,matrix)
+    reader=SimpleNamespace(_random_history_sampling=None,
+        delta_indices={ACTION:list(range(50)),'observation.state':[-2,0]},
+        set_valid_frame_ranges=lambda *args,**kwargs:None)
+    dataset=SimpleNamespace(reader=reader,episodes=[0],meta=SimpleNamespace(total_episodes=1,
+        episodes={0:dict(dataset_from_index=0,dataset_to_index=100)}))
+    filtered=with_semantic_temporal_filter(catalog,dataset)
+    assert filtered.valid_frame_ranges[0]==((0,100),)
+    assert filtered.action_supervision[0].stop(61)==100
+    assert filtered.action_supervision[0].stop(50) is None
+
+
+@pytest.mark.parametrize('mutation',['envelope_segment','cross_visit_completion','model_view','duplicate_segment_id'])
+def test_intervention_rejects_old_envelopes_and_cross_visit_goal_inheritance(tmp_path,mutation):
+    path,payload=_intervention_phase_catalog(tmp_path)
+    episode=payload['episodes']['0']
+    if mutation=='envelope_segment':
+        episode['segments'][0]['frame_stop']=100
+    elif mutation=='cross_visit_completion':
+        episode['views'][0].update(frame_stop=100,completion_frame=90,completion_source='physical_stage_tail')
+    elif mutation=='model_view':
+        episode['views'][0].update(frame_start=45,frame_stop=50)
+    else:
+        boundaries_path=path.parent/'stage_boundaries.json'
+        boundaries=json.loads(boundaries_path.read_text())
+        segments=boundaries['episodes']['0']['phase_segments']
+        segments[1]['segment_id']=segments[0]['segment_id']
+        boundaries_path.write_text(json.dumps(boundaries))
+    path.write_text(json.dumps(payload))
+    with pytest.raises(ValueError,match='overlap|exact expert|model gap'):
+        load_semantic_views(path)
+
+
+def test_unobserved_completion_does_not_become_a_negative_class_prior(tmp_path):
+    from lerobot.action_supervision import ActionSupervision
+    from lerobot.datasets.semantic_views import SemanticView,SemanticViewCatalog
+    views=(SemanticView('unknown','goal_open',('Open.',),'active','demonstrated',
+                        completion_source='unobserved',frame_start=0,frame_stop=8),
+           SemanticView('known','goal_enter',('Enter.',),'complete','hold',frame_start=0,frame_stop=8))
+    catalog=SemanticViewCatalog(tmp_path,{0:views},'',1,(),None,{},
+        action_supervision={0:ActionSupervision(8,((0,8),))})
+    assert semantic_status_priors(catalog,{0:8})['task_complete']==pytest.approx(1.)
+
+
+def test_lost_intervention_sidecar_cannot_fall_back_to_ordinary_phase_envelopes(tmp_path):
+    from lerobot.action_supervision import SIDECAR
+    path,_=_intervention_phase_catalog(tmp_path)
+    root=path.parent.parent
+    (root/SIDECAR).unlink()
+    (root/'meta/info.json').write_text(json.dumps(dict(total_episodes=1)))
+    with pytest.raises(ValueError,match='missing its action-supervision'):
+        load_semantic_views(path)
+
+
 def _catalog(tmp_path, views):
     path = tmp_path / "views.json"
     path.write_text(
@@ -266,7 +354,7 @@ def test_rejects_non_hold_counterfactual(tmp_path):
         )
 
 
-@pytest.mark.parametrize("source", ["physical_stage_tail", "last_stage_base_motion_end", "final_arm_inactive_tail", "last_base_motion_ended"])
+@pytest.mark.parametrize("source", ["physical_stage_tail", "last_stage_base_motion_end", "final_arm_inactive_tail", "last_base_motion_ended", "final_wholebody_settled_tail"])
 def test_physical_stage_tail_uses_explicit_boundary_not_recorded_column(tmp_path, source):
     view = {"intent_id": "go", "status": "active", "action_supervision": "demonstrated",
             "frame_start": 0, "frame_stop": 10, "completion_frame": 2,

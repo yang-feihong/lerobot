@@ -167,11 +167,15 @@ def test_geometry_must_be_recording_keyed_and_complete(tmp_path):
         EpisodeCommandReference(dataset)
 
 
-def test_published_sidecar_geometry_does_not_require_manifest_duplication(tmp_path):
+@pytest.mark.parametrize("manifest_declaration", ["missing", "null"])
+def test_published_sidecar_geometry_does_not_require_manifest_duplication(tmp_path, manifest_declaration):
     metadata(tmp_path)
     path = tmp_path / "diagnostics/conversion_manifest.json"
     manifest = json.loads(path.read_text())
-    del manifest["bags"]["recording"]["arm_geometry"]
+    if manifest_declaration == "missing":
+        del manifest["bags"]["recording"]["arm_geometry"]
+    else:
+        manifest["bags"]["recording"]["arm_geometry"] = None
     path.write_text(json.dumps(manifest))
     original = {p: p.read_bytes() for p in (path, tmp_path / "meta/arm_mounts.json")}
     adapter = EpisodeCommandReference(SimpleNamespace(root=tmp_path, episodes=[0]))

@@ -20,6 +20,7 @@ from lerobot.policies.pi05.transformed_action_stats import _semantic_start_frame
 def fixture():
     history = RandomHistorySamplingConfig(("base", "wrist"), 6, 50, 0.5, 0.15, 0.05, 0.25, 1.0)
     reader = DatasetReader.__new__(DatasetReader)
+    reader.action_supervision = {}
     reader._random_history_sampling = history
     reader._state_history_sampling = None
     reader._random_history_rng = Random(123)

@@ -199,7 +199,7 @@ def test_prepare_catalog_applies_static_filter_to_validation_too(monkeypatch):
         semantic_state_instruction_matrix={}, semantic_exclude_incomplete_static_starts=True,
         semantic_phases=["handle_press"],
     ))
-    catalog = object()
+    catalog = SimpleNamespace(action_supervision={})
     for split in ("train", "validation"):
         assert train.prepare_semantic_sampling_catalog(catalog, split, cfg) is catalog
     assert calls == ["train", "validation"]

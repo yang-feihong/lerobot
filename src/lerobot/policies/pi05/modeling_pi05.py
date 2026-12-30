@@ -88,20 +88,26 @@ def linear_chain_crf_nll(
 ) -> Tensor:
     """Per-sample linear-chain CRF NLL with arbitrary learned transitions."""
     mask = mask.to(torch.bool)
-    first_targets = targets[:, 0]
-    log_partition = start_scores[None, :] + emissions[:, 0]
-    target_score = start_scores[first_targets] + emissions[:, 0].gather(1, first_targets[:, None]).squeeze(1)
-    target_score = target_score * mask[:, 0]
-    for step in range(1, emissions.shape[1]):
+    log_partition = torch.zeros_like(emissions[:, 0])
+    target_score = emissions.new_zeros(emissions.shape[0])
+    nll = emissions.new_zeros(emissions.shape[0])
+    previous = torch.zeros_like(mask[:, 0])
+    for step in range(emissions.shape[1]):
         next_partition = torch.logsumexp(
             log_partition[:, :, None] + transitions[None, :, :] + emissions[:, step, None, :], dim=1
         )
+        next_partition = torch.where(previous[:, None], next_partition, start_scores[None, :] + emissions[:, step])
         log_partition = torch.where(mask[:, step, None], next_partition, log_partition)
-        transition_score = transitions[targets[:, step - 1], targets[:, step]]
         emission_score = emissions[:, step].gather(1, targets[:, step, None]).squeeze(1)
-        target_score = target_score + (transition_score + emission_score) * mask[:, step]
-    nll = torch.logsumexp(log_partition, dim=1) - target_score
-    return torch.where(mask.any(dim=1), nll, torch.zeros_like(nll))
+        transition_score = transitions[targets[:, max(0, step - 1)], targets[:, step]]
+        next_target = torch.where(previous, target_score + transition_score + emission_score,
+                                  start_scores[targets[:, step]] + emission_score)
+        target_score = torch.where(mask[:, step], next_target, target_score)
+        following = mask[:, step+1] if step+1 < emissions.shape[1] else torch.zeros_like(previous)
+        end = mask[:, step] & ~following
+        nll = nll + torch.where(end, torch.logsumexp(log_partition, dim=1)-target_score, 0)
+        previous = mask[:, step]
+    return nll
 
 
 def linear_chain_viterbi(emissions: Tensor, start_scores: Tensor, transitions: Tensor) -> Tensor:
@@ -143,7 +149,19 @@ class LinearChainCRF(nn.Module):
     def nll(self, emissions: Tensor, targets: Tensor, mask: Tensor) -> Tensor:
         return linear_chain_crf_nll(emissions, targets, mask, self.start_scores, self.transitions)
 
-    def decode(self, emissions: Tensor) -> Tensor:
+    def decode(self, emissions: Tensor, mask: Tensor | None = None) -> Tensor:
+        if mask is not None:
+            decoded = torch.zeros(emissions.shape[:2], dtype=torch.long, device=emissions.device)
+            for row, values in enumerate(mask.detach().cpu().tolist()):
+                start = None
+                for step, valid in enumerate([*values, False]):
+                    if valid and start is None:
+                        start = step
+                    elif not valid and start is not None:
+                        decoded[row, start:step] = linear_chain_viterbi(
+                            emissions[row:row+1, start:step], self.start_scores, self.transitions)[0]
+                        start = None
+            return decoded
         return linear_chain_viterbi(emissions, self.start_scores, self.transitions)
 
 
@@ -1414,6 +1432,8 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         action_history_mask=None,
         state_time_offsets=None,
         return_action_features: bool = False,
+        action_target_is_pad: Tensor | None = None,
+        action_channel_is_pad: Tensor | None = None,
     ) -> Tensor | tuple[Tensor, Tensor]:
         """Do a full training forward pass and compute the loss."""
         training_rtc = self.config.training_rtc_config
@@ -1421,6 +1441,16 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             delay = sample_training_rtc_delay(training_rtc, actions.shape[0], actions.device)
             time, _ = make_training_rtc_time(time, delay, actions.shape[1])
         time_expanded = time[..., None] if time.ndim == 2 else time[:, None, None]
+        if action_target_is_pad is not None:
+            if action_target_is_pad.shape != actions.shape[:2]:
+                raise ValueError("Action target mask does not match action chunk")
+            actions = actions.masked_fill(action_target_is_pad[..., None], 0)
+            noise = noise.masked_fill(action_target_is_pad[..., None], 0)
+        if action_channel_is_pad is not None:
+            if action_channel_is_pad.shape != actions.shape:
+                raise ValueError('Action channel mask does not match action targets')
+            actions = actions.masked_fill(action_channel_is_pad, 0)
+            noise = noise.masked_fill(action_channel_is_pad, 0)
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
 
@@ -1437,6 +1467,9 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             state_time_offsets=state_time_offsets,
         )
         suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(x_t, time)
+        if action_target_is_pad is not None:
+            suffix_pad_masks = suffix_pad_masks.clone()
+            suffix_pad_masks[:, -actions.shape[1]:] &= ~action_target_is_pad
 
         if (
             self.paligemma_with_expert.paligemma.model.language_model.layers[0].self_attn.q_proj.weight.dtype
@@ -1477,6 +1510,10 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         v_t = self._apply_checkpoint(action_out_proj_func, suffix_out)
 
         losses = F.mse_loss(u_t, v_t, reduction="none")
+        if action_target_is_pad is not None:
+            losses = losses.masked_fill(action_target_is_pad[..., None], 0)
+        if action_channel_is_pad is not None:
+            losses = losses.masked_fill(action_channel_is_pad, 0)
         if training_rtc is not None and training_rtc.enabled:
             losses = losses.masked_fill((time == 0)[..., None], 0)
         if return_action_features:
@@ -2556,6 +2593,7 @@ class PI05Policy(PreTrainedPolicy):
         losses: Tensor,
         reduction: str,
         action_is_pad: Tensor | None,
+        action_channel_is_pad: Tensor | None = None,
     ) -> Tensor:
         """Uniformly reduce continuous action loss over non-padding elements."""
         if action_is_pad is None:
@@ -2566,8 +2604,10 @@ class PI05Policy(PreTrainedPolicy):
                 raise ValueError(
                     f"action_is_pad shape {tuple(valid.shape)} does not match loss shape {tuple(losses.shape[:2])}"
                 )
-        weights = valid.to(losses.dtype).unsqueeze(-1)
-        per_sample_denominator = weights.sum(dim=(1, 2)) * losses.shape[-1]
+        weights = valid.to(losses.dtype).unsqueeze(-1).expand_as(losses)
+        if action_channel_is_pad is not None:
+            weights = weights * ~action_channel_is_pad
+        per_sample_denominator = weights.sum(dim=(1, 2))
         valid_batch = per_sample_denominator > 0
         if not bool(valid_batch.any()):
             raise ValueError("uniform_valid action loss received a batch containing only padding")
@@ -2577,7 +2617,7 @@ class PI05Policy(PreTrainedPolicy):
         ]
         if reduction == "none":
             return per_sample
-        return (losses * weights).sum() / (weights.sum() * losses.shape[-1])
+        return (losses * weights).sum() / weights.sum()
 
     @staticmethod
     def _normalized_bool_mask(actions: Tensor, dim: int, true_side: str = "positive") -> Tensor:
@@ -2658,6 +2698,7 @@ class PI05Policy(PreTrainedPolicy):
         ee_delta_is_valid: Tensor | None = None,
         loss_semantic_ids: Tensor | None = None,
         loss_semantic_names: tuple[str, ...] | None = None,
+        completion_is_pad: Tensor | None = None,
     ) -> tuple[Tensor, dict]:
         """Reduce PI0.5 action losses with the B2+Z1 gate-aware schema."""
         names = list(self.config.action_feature_names or [])
@@ -2692,6 +2733,8 @@ class PI05Policy(PreTrainedPolicy):
             blocked_target = self._normalized_bool_mask(actions, name_to_dim["task_blocked"])
         if completion_target is not None and blocked_target is not None:
             overlap = completion_target & blocked_target & valid_mask
+            if completion_is_pad is not None:
+                overlap &= ~completion_is_pad
             if bool(overlap.any()):
                 raise ValueError("task_complete and task_blocked cannot both be true")
         # Completion is an additional prediction target, not an action-validity
@@ -2777,8 +2820,7 @@ class PI05Policy(PreTrainedPolicy):
                 ),
             ),
         ]:
-            training_rtc = self.config.training_rtc_config
-            if training_rtc is not None and training_rtc.enabled and weights.numel():
+            if weights.numel():
                 # The optional floor for inactive continuous channels must not
                 # reintroduce known prefixes or dataset padding into the loss.
                 dim_losses = dim_losses * valid_mask[..., None]
@@ -2790,6 +2832,8 @@ class PI05Policy(PreTrainedPolicy):
         if completion_target is not None:
             completion_dim = name_to_dim["task_complete"]
             completion_valid = valid_mask
+            if completion_is_pad is not None:
+                completion_valid = completion_valid & ~completion_is_pad
             completion_weights = (
                 self._global_bool_weights("task_complete", completion_target, completion_valid) * bool_weight
             )
@@ -2798,7 +2842,7 @@ class PI05Policy(PreTrainedPolicy):
             weight_parts.append(completion_weights)
             loss_part_names.append("task_complete")
             bool_dim_stats["gate_true_frac/task_complete"] = float(
-                completion_target[completion_valid].float().mean().detach().cpu().item()
+                ((completion_target & completion_valid).sum() / completion_valid.sum().clamp_min(1)).detach().cpu().item()
             )
             bool_dim_stats["gate_loss/task_complete"] = float(
                 ((completion_losses * completion_weights).sum() / completion_weights.sum().clamp_min(1e-6))
@@ -2973,6 +3017,7 @@ class PI05Policy(PreTrainedPolicy):
         reduction: str,
         action_is_pad: Tensor | None,
         ee_delta_is_valid: Tensor | None = None,
+        completion_is_pad: Tensor | None = None,
     ) -> tuple[Tensor, dict]:
         names = list(self.config.action_feature_names or [])
         name_to_dim = {name: index for index, name in enumerate(names)}
@@ -3028,6 +3073,8 @@ class PI05Policy(PreTrainedPolicy):
             ),
             self._masked_dim_loss(flow_losses, ee_dims, ee_valid, self.config.action_continuous_loss_weight),
         ):
+            part = part * valid[..., None]
+            weights = weights * valid[..., None]
             continuous_parts.append(part.reshape(actions.shape[0], -1))
             continuous_weights.append(weights.reshape(actions.shape[0], -1))
         continuous_loss = torch.cat(continuous_parts, dim=1).sum(dim=1) / torch.cat(
@@ -3063,19 +3110,20 @@ class PI05Policy(PreTrainedPolicy):
         gripper_loss = gripper_crf + balanced_emission_loss(
             "gripper_target", logits["gripper_state"], gripper, action_valid
         )
-        completion_loss = absorbing_hazard_nll(logits["task_complete"], complete, valid)
+        completion_valid = valid if completion_is_pad is None else valid & ~completion_is_pad
+        completion_loss = absorbing_hazard_nll(logits["task_complete"], complete, completion_valid)
         completion_state_element = F.binary_cross_entropy_with_logits(
             logits["task_complete"], complete.float(), reduction="none"
         )
-        completion_state_weights = self._global_bool_weights("task_complete", complete, valid)
+        completion_state_weights = self._global_bool_weights("task_complete", complete, completion_valid)
         completion_state_loss = (completion_state_element * completion_state_weights).sum(
             1
         ) / completion_state_weights.sum(1).clamp_min(1e-6)
         completion_loss = completion_loss + completion_state_loss
 
-        arm_prediction = self.model.arm_mode_crf.decode(logits["arm_mode"])
-        gripper_prediction = self.model.gripper_state_crf.decode(logits["gripper_state"])
-        complete_prediction = absorbing_bool_decode(logits["task_complete"])
+        arm_prediction = self.model.arm_mode_crf.decode(logits["arm_mode"], action_valid)
+        gripper_prediction = self.model.gripper_state_crf.decode(logits["gripper_state"], action_valid)
+        complete_prediction = absorbing_bool_decode(logits["task_complete"].masked_fill(~completion_valid, -torch.inf))
 
         def masked_accuracy(prediction: Tensor, target: Tensor, target_valid: Tensor) -> float:
             correct = (prediction == target) & target_valid
@@ -3105,7 +3153,8 @@ class PI05Policy(PreTrainedPolicy):
             return metrics
 
         discrete_weight = float(self.config.action_bool_loss_weight)
-        per_sample = continuous_loss + discrete_weight * (arm_loss + gripper_loss + completion_loss) / 3.0
+        discrete_groups = 2 + completion_valid.any(dim=1).to(flow_losses.dtype)
+        per_sample = continuous_loss + discrete_weight * (arm_loss + gripper_loss + completion_loss) / discrete_groups
         info = {
             "structured_temporal_action_loss": 1.0,
             "continuous_loss": float(continuous_loss.mean().detach().cpu()),
@@ -3114,7 +3163,7 @@ class PI05Policy(PreTrainedPolicy):
             "discrete_loss/task_complete": float(completion_loss.mean().detach().cpu()),
             "discrete_accuracy/arm_mode": masked_accuracy(arm_prediction, arm_mode, action_valid),
             "discrete_accuracy/gripper_target": masked_accuracy(gripper_prediction, gripper, action_valid),
-            "discrete_accuracy/task_complete": masked_accuracy(complete_prediction, complete, valid),
+            "discrete_accuracy/task_complete": masked_accuracy(complete_prediction, complete, completion_valid),
             "continuous_mask_frac/ee_pose": float(ee_valid.float().mean().detach().cpu()),
             "arm_mode_frac/ee": float(
                 ((arm_mode == 0) & action_valid).sum().detach().cpu() / action_valid.sum().clamp_min(1).cpu()
@@ -3263,6 +3312,25 @@ class PI05Policy(PreTrainedPolicy):
         tokens, masks = batch[f"{OBS_LANGUAGE_TOKENS}"], batch[f"{OBS_LANGUAGE_ATTENTION_MASK}"]
 
         actions = self.prepare_action(batch)
+        from lerobot.action_supervision import MASK_KEY, COMPLETION_MASK_KEY
+
+        target_excluded = batch.get(MASK_KEY)
+        if target_excluded is not None:
+            target_excluded = target_excluded.to(device=actions.device, dtype=torch.bool)
+            if target_excluded.shape != actions.shape[:2]:
+                raise ValueError("Expert supervision mask does not match prepared action chunk")
+            actions = actions.masked_fill(target_excluded[..., None], 0)
+        completion_excluded = batch.get(COMPLETION_MASK_KEY)
+        channel_excluded = None
+        if completion_excluded is not None:
+            completion_excluded = completion_excluded.to(device=actions.device, dtype=torch.bool)
+            if completion_excluded.shape != actions.shape[:2]:
+                raise ValueError('Completion evidence mask does not match prepared action chunk')
+            names = list(self.config.action_feature_names or [])
+            if 'task_complete' in names:
+                channel_excluded = torch.zeros_like(actions, dtype=torch.bool)
+                channel_excluded[..., names.index('task_complete')] = completion_excluded
+                actions = actions.masked_fill(channel_excluded, 0)
         images = mask_image_frames(
             images,
             img_masks,
@@ -3297,6 +3365,8 @@ class PI05Policy(PreTrainedPolicy):
         # the next chunk is computed. These are distinct from action history.
         training_rtc = self.config.training_rtc_config
         action_is_pad = batch.get(f"{ACTION}_is_pad")
+        if target_excluded is not None:
+            action_is_pad = target_excluded if action_is_pad is None else action_is_pad.bool() | target_excluded
         rtc_prefix_mask = None
         if training_rtc is not None and training_rtc.enabled:
             delay = sample_training_rtc_delay(
@@ -3327,6 +3397,8 @@ class PI05Policy(PreTrainedPolicy):
             state_time_offsets=(
                 batch[STATE_TIMES][:, -state_window_num_frames:] if STATE_TIMES in batch else None
             ),
+            **({"action_target_is_pad": target_excluded} if target_excluded is not None else {}),
+            **({'action_channel_is_pad': channel_excluded} if channel_excluded is not None else {}),
         )
         if self.config.discrete_action_training_mode == "structured_temporal" or self.config.action_predict_reset_preset:
             losses, action_features = model_output
@@ -3355,10 +3427,17 @@ class PI05Policy(PreTrainedPolicy):
                 value = value + preset_loss
                 loss_dict["loss"] = float(value.detach().mean().cpu())
             return value, loss_dict
-        if rtc_prefix_mask is not None:
+        if action_is_pad is not None:
             valid = ~action_is_pad
             per_dim = (losses * valid[..., None]).sum(dim=(0, 1)) / valid.sum().clamp_min(1)
             loss_dict["loss_per_dim"] = per_dim.detach().cpu().tolist()
+        if channel_excluded is not None:
+            valid_channels = ~channel_excluded[..., :original_action_dim]
+            if action_is_pad is not None:
+                valid_channels &= ~action_is_pad[..., None]
+            per_dim = (losses * valid_channels).sum(dim=(0, 1)) / valid_channels.sum(dim=(0, 1)).clamp_min(1)
+            loss_dict['loss_per_dim'] = per_dim.detach().cpu().tolist()
+        if rtc_prefix_mask is not None:
             loss_dict["training_rtc_delay_mean"] = float(delay.float().mean().item())
         if self.config.mem_vit_enabled:
             loss_dict["mem_image_num_frames"] = float(mem_vit_lengths.float().mean().item())
@@ -3387,8 +3466,9 @@ class PI05Policy(PreTrainedPolicy):
                 structured_logits,
                 actions[:, :, :original_action_dim],
                 reduction,
-                batch.get(f"{ACTION}_is_pad"),
+                action_is_pad,
                 batch.get(EE_DELTA_VALID_KEY),
+                completion_is_pad=completion_excluded,
             )
             loss_dict.update(structured_loss_dict)
             return finish_loss(loss)
@@ -3398,6 +3478,7 @@ class PI05Policy(PreTrainedPolicy):
                 losses,
                 reduction,
                 action_is_pad,
+                None if channel_excluded is None else channel_excluded[..., :original_action_dim],
             )
             scalar_loss = loss.mean() if loss.ndim else loss
             loss_dict["loss"] = scalar_loss.item()
@@ -3412,12 +3493,14 @@ class PI05Policy(PreTrainedPolicy):
                 batch.get(EE_DELTA_VALID_KEY),
                 batch.get("loss_semantic_id"),
                 batch.get("loss_semantic_names"),
+                completion_is_pad=completion_excluded,
             )
             loss_dict.update(gate_loss_dict)
             return finish_loss(loss)
 
-        if rtc_prefix_mask is not None:
-            loss = self._uniform_valid_action_loss(losses, reduction, action_is_pad)
+        if action_is_pad is not None or channel_excluded is not None:
+            loss = self._uniform_valid_action_loss(losses, reduction, action_is_pad,
+                None if channel_excluded is None else channel_excluded[..., :original_action_dim])
             loss_dict["loss"] = (loss.mean() if loss.ndim else loss).item()
             return finish_loss(loss)
 

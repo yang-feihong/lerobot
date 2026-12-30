@@ -47,7 +47,7 @@ class EpisodeCommandReference:
             geometry = data["recordings"][key]
             # Published recordings may carry geometry only in the keyed sidecar.
             # If the manifest duplicates it, both declarations must agree.
-            if "arm_geometry" in record and geometry != record["arm_geometry"]:
+            if record.get("arm_geometry") is not None and geometry != record["arm_geometry"]:
                 raise ValueError(f"Command reference geometry provenance mismatch: {key}")
             collection = np.asarray(geometry["collection_ik_mount_position_m"], dtype=np.float32)
             derived = np.asarray(geometry["derived_mount_position_m"], dtype=np.float32)

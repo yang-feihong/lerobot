@@ -140,6 +140,27 @@ def test_disabled_objective_preserves_ordinary_flow_and_rng(tiny_model):
     assert torch.count_nonzero(scalar[:, :2]) > 0
 
 
+def test_expert_prefix_loss_and_gradients_ignore_all_masked_targets(tiny_model):
+    model = tiny_model.eval()
+    model.config.training_rtc_config.enabled = False
+    inputs = _inputs()
+    actions = torch.randn(2, 4, 2, requires_grad=True)
+    noise, time = torch.randn_like(actions), torch.tensor([0.3, 0.7])
+    excluded = torch.tensor([[False, False, True, True], [False, False, False, True]])
+    first = model(**inputs, actions=actions, noise=noise, time=time, action_target_is_pad=excluded)
+    first.sum().backward()
+    assert (actions.grad[excluded] == 0).all()
+    parameter_gradient = model.action_out_proj.weight.grad.clone()
+    model.zero_grad(set_to_none=True)
+    changed = actions.detach().clone().masked_fill(excluded[..., None], 9999).requires_grad_()
+    changed_noise = noise.masked_fill(excluded[..., None], -9999)
+    second = model(**inputs, actions=changed, noise=changed_noise, time=time, action_target_is_pad=excluded)
+    second.sum().backward()
+    torch.testing.assert_close(first, second, rtol=0, atol=0)
+    torch.testing.assert_close(parameter_gradient, model.action_out_proj.weight.grad, rtol=0, atol=0)
+    assert (second[excluded] == 0).all()
+
+
 def test_cached_training_sampler_freezes_prefix_each_step(tiny_model, monkeypatch):
     model = tiny_model.eval()
     noise, target = torch.randn(2, 4, 2), torch.randn(2, 4, 2)
@@ -189,7 +210,9 @@ def test_real_cached_sampler_zero_delay_matches_legacy_and_inference_dispatch(ti
 
 @pytest.mark.parametrize("schema", ["off", "uniform_valid", "always"])
 @pytest.mark.parametrize("reduction", ["mean", "none"])
-def test_policy_reduction_excludes_prefix_and_padding(monkeypatch, schema, reduction):
+@pytest.mark.parametrize("expert_only", [False, True])
+@pytest.mark.parametrize("rtc_enabled", [False, True])
+def test_policy_reduction_excludes_prefix_and_padding(monkeypatch, schema, reduction, expert_only, rtc_enabled):
     policy = pi05.PI05Policy.__new__(pi05.PI05Policy)
     torch.nn.Module.__init__(policy)
     policy.config = PI05Config(
@@ -201,7 +224,7 @@ def test_policy_reduction_excludes_prefix_and_padding(monkeypatch, schema, reduc
         action_loss_schema=schema,
         action_feature_names=["b2_vx", "b2_vy", "b2_omega_z"],
         action_masked_continuous_min_weight=0.2,
-        training_rtc_config=TrainingRTCConfig(enabled=True, simulated_delay=3),
+        training_rtc_config=TrainingRTCConfig(enabled=rtc_enabled, simulated_delay=3),
     )
     losses = torch.tensor([100.0, 4.0, 8.0, 200.0]).reshape(1, 4, 1).expand(1, 4, 3).requires_grad_()
     policy.model = SimpleNamespace(
@@ -221,11 +244,59 @@ def test_policy_reduction_excludes_prefix_and_padding(monkeypatch, schema, reduc
         OBS_LANGUAGE_TOKENS: torch.ones(1, 2, dtype=torch.long),
         OBS_LANGUAGE_ATTENTION_MASK: torch.ones(1, 2, dtype=torch.bool),
     }
+    if expert_only:
+        from lerobot.action_supervision import MASK_KEY
+        batch[MASK_KEY] = batch.pop(f"{ACTION}_is_pad")
     loss, info = policy(batch, reduction=reduction)
-    assert loss.item() == pytest.approx(6.0)
-    assert info["training_rtc_delay_mean"] == 1.0
-    assert info["loss_per_dim"] == pytest.approx([6.0] * 3)
-    assert policy.model.forward.call_args.args[6].tolist() == [[0.0, 0.5, 0.5, 0.5]]
+    expected = 6.0 if rtc_enabled else 112/3
+    assert loss.item() == pytest.approx(expected)
+    if rtc_enabled:
+        assert info["training_rtc_delay_mean"] == 1.0
+        assert policy.model.forward.call_args.args[6].tolist() == [[0.0, 0.5, 0.5, 0.5]]
+    assert info["loss_per_dim"] == pytest.approx([expected] * 3)
     loss.sum().backward()
-    assert (losses.grad[:, [0, 3]] == 0).all()
+    assert (losses.grad[:, 3] == 0).all()
+    if rtc_enabled:
+        assert (losses.grad[:, 0] == 0).all()
     assert (losses.grad[:, 1:3] > 0).all()
+
+
+def test_structured_crf_does_not_use_masked_prefix_or_tail():
+    crf=pi05.LinearChainCRF(3, initial_stay_bias=2.)
+    emissions=torch.randn(2,6,3,requires_grad=True)
+    targets=torch.tensor([[0,1,2,1,0,0],[0,0,1,2,2,1]])
+    valid=torch.tensor([[False,True,True,True,False,False],[True,True,False,True,True,False]])
+    first=crf.nll(emissions,targets,valid)
+    first.sum().backward()
+    assert (emissions.grad[~valid]==0).all()
+    changed=emissions.detach().clone().masked_fill(~valid[...,None],1000)
+    changed_targets=targets.masked_fill(~valid,2)
+    second=crf.nll(changed,changed_targets,valid)
+    torch.testing.assert_close(first,second)
+    torch.testing.assert_close(crf.decode(emissions.detach(),valid),crf.decode(changed,valid))
+
+
+def test_missing_completion_channel_does_not_leak_into_actions_or_gradients(tiny_model):
+    model=tiny_model.eval();inputs=_inputs()
+    model.config.training_rtc_config.enabled=False
+    actions=torch.randn(2,4,2,requires_grad=True);noise=torch.randn_like(actions)
+    excluded=torch.zeros_like(actions,dtype=torch.bool);excluded[0,:,1]=True
+    time=torch.full((2,),.5)
+    first=model(**inputs,actions=actions,noise=noise,time=time,action_channel_is_pad=excluded)
+    first.sum().backward();gradient=model.action_out_proj.weight.grad.clone()
+    assert (actions.grad[excluded]==0).all()
+    model.zero_grad(set_to_none=True)
+    second=model(**inputs,actions=actions.detach().masked_fill(excluded,9999),
+        noise=noise.masked_fill(excluded,-9999),time=time,action_channel_is_pad=excluded)
+    second.sum().backward()
+    torch.testing.assert_close(first,second,rtol=0,atol=0)
+    torch.testing.assert_close(gradient,model.action_out_proj.weight.grad,rtol=0,atol=0)
+
+
+def test_uniform_loss_keeps_actions_when_only_completion_evidence_is_missing():
+    losses=torch.ones(2,4,3,requires_grad=True)
+    excluded=torch.zeros_like(losses,dtype=torch.bool);excluded[0,:,2]=True
+    loss=pi05.PI05Policy._uniform_valid_action_loss(losses,'mean',None,excluded)
+    assert loss.item()==1
+    loss.backward()
+    assert (losses.grad[0,:,2]==0).all() and (losses.grad[0,:,:2]>0).all()

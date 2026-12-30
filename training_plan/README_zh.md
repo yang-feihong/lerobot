@@ -10,6 +10,29 @@
 存储的 `action[5:14]`。旧 checkpoint 缺少该字段时仍按历史 `control_action`
 解释，不隐式改变监督源。1130 起的旧完整历史模型须显式迁移，不能普通续训或直接推理。
 
+## 专家接管监督
+
+PI05 在现有数据读取、语义采样和损失路径中消费 `meta/action_supervision.json`。
+普通示范保持原行为；显式接管数据缺侧车或来源不匹配则报错。源控制归属、物理阶段、
+目标完成三者独立，不能把接管结束标成任务完成，也不能把阶段包络当全专家。
+
+专家段尾部不足一个 chunk 仍可监督：Reader 用真实时间偏移保留专家前缀，
+`action_supervision_is_pad` 只限制未来目标，不限制真实过去的模型控制历史。
+处理器合并现有 padding/EE 双端点有效性，静止尾部补齐不得重新启用接管排除。
+模型在 flow 目标、加噪、注意力及各损失/指标上统一隔离无监督尾部；动作归一化统计也
+只使用有效专家位置。EE delta 起点必须还有同段内第二个端点。
+同一个窗口不跨模型间隔拼接后续专家段；后段由现有 sampler 独立抽取。
+
+接管数据的阶段来自 `stage_boundaries.json/phase_segments` 的精确访问范围；允许模型执行后
+专家退回更早阶段，不跨模型区借用阶段或完成状态。`context_frame_ranges` 仅说明事实上下文
+可用性，不为模型区赋予阶段。旧包络语义侧车、跨访问的 goal/complete 关系会明确报错。
+缺少完成证据的关系以 `completion_source=unobserved` 登记，运行时用 `task_complete_is_pad`
+单独屏蔽 complete 的干净目标、加噪、损失和指标，仍保留其他动作监督；类先验不把未知计作负类。
+
+仍使用既有 preset、state×instruction 分组、配方和不可变 release，不新增 DAgger trainer。
+当前掩码适配仅支持 map-style PI05；未适配的 streaming/其他 policy 明确拒绝。
+普通 resume 仍锁定旧发布版本；采用新数据需显式发布及 fork，不热改运行中的训练。
+
 ## 数据配方与不可变发布
 
 任务用 `data_recipe` 选来源组合，用 `training_preset` 选监督矩阵，两者独立。
@@ -106,6 +129,15 @@ start/resume/fork 及对应 dry-run 均显式使用快照中的同一文件，�
 步数不因选择联合预设而自动扩大。
 
 ### 仿真 / 实采比例（训练配置，不是数据配方）
+
+`five_task_balanced` 在既有组合编译器上增加 `external_placement`（单阶段
+`external_object_placement`），五类任务各占 20%；推门引用
+`three_stage_plus_full`、拉门引用 `pull_joint_plus_full`，两者内部均为三个物理阶段
+各搭配本阶段 goal 与 full command，共六类组合，各占本任务的 1/6。
+筐内抓取沿用 `grasp`，外部抓取沿用 `external_grasp_joint_plus_full`（四组合）。
+旧 `four_task_balanced` 保持不变。具体训练轮次在本轮任务配置中选择该 preset；
+采用新 READY 发布物时必须显式 fork，
+保留原模型、optimizer、scheduler 和 EE/MEM 契约，不改写历史 checkpoint。
 
 同一正式发布物可重复用于任意比例，无需重建或复制数据。在 job 中增加
 `"domain_weights": {"simulation": 3, "real": 1}` 即为仿真 3:实采 1；

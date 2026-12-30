@@ -370,6 +370,28 @@ def test_processor_uses_new_schema_without_mutating_raw_transition():
     assert step.get_config()["include_task_complete"] is True
 
 
+def test_expert_exclusion_is_not_reenabled_as_terminal_static_padding():
+    from lerobot.action_supervision import MASK_KEY
+    action = torch.zeros(1, 4, 16)
+    action[..., 3] = 1.0
+    action[..., 5] = action[..., 9] = 1.0
+    transition = {
+        TransitionKey.OBSERVATION: {OBS_STATE: torch.zeros(1, 49)},
+        TransitionKey.ACTION: _stored_control_action(action),
+        TransitionKey.COMPLEMENTARY_DATA: {
+            f"{ACTION}_is_pad": torch.tensor([[False, False, True, True]]),
+            MASK_KEY: torch.tensor([[False, False, True, True]]),
+        },
+    }
+    step = Pi05ActionRepresentationProcessorStep(
+        dt=0.02, representation='velocity', z1_representation='ee_delta',
+        state_indices=(0,12,37,38,39), supervise_terminal_static_padding=True,
+    )
+    result = step(transition)[TransitionKey.COMPLEMENTARY_DATA]
+    assert result[MASK_KEY].tolist() == [[False, True, True]]
+    assert result[f'{ACTION}_is_pad'].tolist() == [[False, True, True]]
+
+
 def test_processor_appends_instruction_relative_task_blocked_channel():
     action = torch.zeros(1, 3, 16)
     action[..., 5] = 1.0
@@ -392,6 +414,19 @@ def test_processor_appends_instruction_relative_task_blocked_channel():
     transformed = step(transition)[TransitionKey.ACTION]
     assert transformed.shape == (1, 2, 17)
     torch.testing.assert_close(transformed[..., -1], blocked[..., :-1])
+
+
+def test_completion_evidence_mask_tracks_source_action_not_ee_delta_endpoint():
+    from lerobot.action_supervision import COMPLETION_MASK_KEY
+    action=torch.zeros(1,4,16);action[...,5]=1.;action[...,9]=1.
+    unknown=torch.tensor([[True,False,False,True]])
+    transition={TransitionKey.OBSERVATION:{OBS_STATE:torch.zeros(1,49)},
+        TransitionKey.ACTION:_stored_control_action(action),
+        TransitionKey.COMPLEMENTARY_DATA:{f'{ACTION}_is_pad':torch.zeros(1,4,dtype=torch.bool),
+            COMPLETION_MASK_KEY:unknown}}
+    step=Pi05ActionRepresentationProcessorStep(dt=.02,representation='velocity',z1_representation='ee_delta')
+    result=step(transition)[TransitionKey.COMPLEMENTARY_DATA]
+    assert result[COMPLETION_MASK_KEY].tolist()==[[True,False,False]]
 
 
 def test_action_multiplicity_can_cap_chunk_start_frames():

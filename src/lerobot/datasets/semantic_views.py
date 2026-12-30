@@ -32,6 +32,7 @@ VALID_STATUS = {"active", "complete", "blocked"}
 VALID_ACTION_SUPERVISION = {"demonstrated", "hold"}
 EXPLICIT_COMPLETION_SOURCES = {
     "physical_stage_tail", "last_stage_base_motion_end", "final_arm_inactive_tail",
+    "final_wholebody_settled_tail",  # Canonical external-placement completion evidence.
     "last_base_motion_ended",  # Simulation adapter's shared base-motion completion rule.
 }
 
@@ -51,6 +52,7 @@ class SemanticView:
     frame_stop: int | None = None
     completion_frame: int | None = None
     view_kind: str = "primary"
+    completion_target_phase: str | None = None
 
 
 @dataclass(frozen=True)
@@ -83,6 +85,11 @@ class SemanticViewCatalog:
     image_valid_start_frames: dict[int, int] = field(default_factory=dict)
     # Loss-sampling entry ranges; physical stages and completion remain immutable.
     stage_entry_starts: dict[tuple[int, str], int] = field(default_factory=dict)
+    action_supervision: dict = field(default_factory=dict)
+    minimum_action_span: int = 0
+    # Factual context is not a phase assignment. In intervention recordings it
+    # can include model history even though phase segments contain experts only.
+    context_frame_ranges: dict[int, tuple[tuple[int, int], ...]] = field(default_factory=dict)
 
 
 def stage_entry_start(poses: np.ndarray, boundary: int, previous_start: int) -> int:
@@ -110,6 +117,9 @@ def with_stage_entry_lookback(
     candidates = []
     physical = catalog.segments if catalog.physical_segments is None else catalog.physical_segments
     for episode in dataset.episodes or range(dataset.meta.total_episodes):
+        if episode in catalog.action_supervision:
+            # A previous visit cannot lend its phase into a fresh takeover.
+            continue
         segments = sorted(physical.get(episode, ()), key=lambda s: s.frame_start)
         for previous, segment in zip(segments, segments[1:], strict=False):
             if phases is not None and segment.phase not in phases:
@@ -180,7 +190,13 @@ def with_semantic_temporal_filter(catalog: SemanticViewCatalog, dataset) -> Sema
         episode_lengths[episode] = length
         components = []
         physical = catalog.segments if catalog.physical_segments is None else catalog.physical_segments
-        for segment in sorted(physical.get(episode, ()), key=lambda s: s.frame_start):
+        context = physical.get(episode, ())
+        if episode in catalog.action_supervision:
+            if episode not in catalog.context_frame_ranges:
+                raise ValueError('Intervention episode is missing explicit physical context ranges')
+            context = tuple(SemanticSegment('__context__', start, stop)
+                            for start, stop in catalog.context_frame_ranges[episode])
+        for segment in sorted(context, key=lambda s: s.frame_start):
             if not 0 <= segment.frame_start < segment.frame_stop <= length:
                 raise ValueError(f"semantic segment exceeds physical episode {episode}")
             image_start=catalog.image_valid_start_frames.get(episode,0)
@@ -263,10 +279,20 @@ def semantic_view_start_allowed(
         last_teacher = (
             frame if complete or view.action_supervision == "hold" else frame + catalog.future_action_frames
         )
+        if episode in catalog.action_supervision:
+            stop = catalog.action_supervision[episode].stop(frame)
+            if stop is None:
+                return False
+            last_teacher = min(last_teacher, stop - 1)
         if view.completion_frame is not None and not complete:
             last_teacher = min(last_teacher, view.completion_frame - 1)
         if component_stop < catalog.episode_lengths[episode] and last_teacher >= component_stop:
             return False
+    if episode in catalog.action_supervision and catalog.action_supervision[episode].stop(frame) is None:
+        return False
+    if (episode in catalog.action_supervision
+            and frame + catalog.minimum_action_span >= catalog.action_supervision[episode].stop(frame)):
+        return False
     if catalog.static_first_action_frames is None or complete:
         return True
     return view.action_supervision != "hold" and (episode, frame) not in catalog.static_first_action_frames
@@ -329,7 +355,7 @@ def load_semantic_views(path: str | Path, *, task_namespaces: list[str] | None =
                 raise ValueError(f"intent {intent_id!r} has no usable instructions")
             if status not in VALID_STATUS or supervision not in VALID_ACTION_SUPERVISION:
                 raise ValueError(f"invalid view status/supervision in episode {episode_key}: {raw}")
-            if completion_source not in {"zero", "recorded"} | EXPLICIT_COMPLETION_SOURCES or weight <= 0:
+            if completion_source not in {"zero", "recorded", "unobserved"} | EXPLICIT_COMPLETION_SOURCES or weight <= 0:
                 raise ValueError(f"invalid completion source/weight in episode {episode_key}: {raw}")
             if status != "active" and supervision != "hold":
                 raise ValueError("complete/blocked views must use deterministic hold supervision")
@@ -338,6 +364,9 @@ def load_semantic_views(path: str | Path, *, task_namespaces: list[str] | None =
             frame_start = raw.get("frame_start")
             frame_stop = raw.get("frame_stop")
             completion_frame = raw.get("completion_frame")
+            if completion_source=='unobserved' and (completion_frame is not None
+                    or not isinstance(raw.get('completion_target_phase'),str) or not raw['completion_target_phase']):
+                raise ValueError('Unobserved completion requires an explicit target phase and no completion frame')
             if completion_source in EXPLICIT_COMPLETION_SOURCES and (
                 type(completion_frame) is not int or completion_frame < 0
             ):
@@ -359,6 +388,7 @@ def load_semantic_views(path: str | Path, *, task_namespaces: list[str] | None =
                     frame_stop=None if frame_stop is None else int(frame_stop),
                     completion_frame=None if completion_frame is None else int(completion_frame),
                     view_kind=str(raw.get("view_kind", "primary")),
+                    completion_target_phase=raw.get('completion_target_phase'),
                 )
             )
         parsed[int(episode_key)] = tuple(views)
@@ -392,7 +422,12 @@ def load_semantic_views(path: str | Path, *, task_namespaces: list[str] | None =
             raise ValueError("selected_episodes contains duplicates")
         if set(selected_episodes) != set(parsed):
             raise ValueError("selected_episodes must exactly match semantic-view episode keys")
+    from lerobot.action_supervision import load_action_supervision
+    from lerobot.phase_segments import validate_phase_segments
+
+    supervision = load_action_supervision(path.parent.parent)
     physical_segments = None
+    context_ranges = {}
     boundaries_path = path.parent / "stage_boundaries.json"
     if boundaries_path.is_file():
         boundaries = json.loads(boundaries_path.read_text())
@@ -400,7 +435,36 @@ def load_semantic_views(path: str | Path, *, task_namespaces: list[str] | None =
         for episode_key, entry in boundaries["episodes"].items():
             if task_namespaces and episode_key not in payload['episodes']:
                 continue
-            physical_segments[int(episode_key)] = tuple(
+            index = int(episode_key)
+            if 'phase_segments' in entry and index not in supervision:
+                raise ValueError('Expert phase evidence is missing its action-supervision contract')
+            if index in supervision:
+                exact = validate_phase_segments(entry['phase_segments'], supervision[index])
+                def phase_name(phase):
+                    return f"{payload['episodes'][episode_key]['task_family']}::{phase}" if task_namespaces else phase
+                physical_segments[index] = tuple(SemanticSegment(
+                    phase_name(s['phase']), s['frame_start'], s['frame_stop'], s['source_group']) for s in exact)
+                expected = set(physical_segments[index])
+                if index in parsed and (not parsed_segments[index] or any(s not in expected for s in parsed_segments[index])):
+                    raise ValueError('Intervention semantic segments disagree with exact expert phase visits')
+                for view in parsed.get(index, ()):
+                    start, stop = view.frame_start, view.frame_stop
+                    run_stop = None if start is None else supervision[index].stop(start)
+                    if (run_stop is None or stop is None or stop > run_stop
+                            or view.completion_frame is not None and not start <= view.completion_frame < stop):
+                        raise ValueError('Intervention semantic view crosses a model gap or carries completion across visits')
+                ranges = entry['context_frame_ranges']
+                previous = 0
+                for start, stop in ranges:
+                    if (type(start) is not int or type(stop) is not int
+                            or not 0 <= start < stop <= supervision[index].frames or start < previous):
+                        raise ValueError('Invalid intervention physical context range')
+                    previous = stop
+                if not ranges:
+                    raise ValueError('Intervention physical context must not be empty')
+                context_ranges[index] = tuple(tuple(pair) for pair in ranges)
+                continue
+            physical_segments[index] = tuple(
                 SemanticSegment(
                     f"{payload['episodes'][episode_key]['task_family']}::{phase}" if task_namespaces else phase,
                     int(definition["frame_start"]),
@@ -412,6 +476,13 @@ def load_semantic_views(path: str | Path, *, task_namespaces: list[str] | None =
                 # additional physical state overlapping the component stages.
                 if definition["selected"] and not phase.startswith("full_episode_")
             )
+    if any(index in parsed and (physical_segments is None or index not in physical_segments)
+           for index in supervision):
+        raise ValueError('Intervention semantics require exact physical phase evidence')
+    if any(index not in supervision and any(view.completion_source=='unobserved' for view in views)
+           for index,views in parsed.items()):
+        raise ValueError('Unobserved expert completion requires action-supervision evidence')
+
     return SemanticViewCatalog(
         path,
         parsed,
@@ -428,6 +499,8 @@ def load_semantic_views(path: str | Path, *, task_namespaces: list[str] | None =
         },
         physical_segments=physical_segments,
         image_valid_start_frames=image_starts,
+        action_supervision=supervision,
+        context_frame_ranges=context_ranges,
     )
 
 
@@ -720,8 +793,25 @@ def semantic_pair_probabilities(plan, state, intent, absolute_frames):
     return result
 
 
+def _complete_fraction(catalog, episode, view, frames, horizon):
+    if view.status == 'complete':
+        return np.ones(len(frames))
+    if view.completion_frame is None:
+        return np.zeros(len(frames))
+    stride = catalog.action_stride_dataset_frames
+    first = np.maximum(0, (view.completion_frame - frames + stride - 1) // stride)
+    length = np.full(len(frames), horizon)
+    if episode in catalog.action_supervision:
+        stops = np.asarray([catalog.action_supervision[episode].stop(int(frame)) for frame in frames])
+        if view.frame_stop is not None:
+            stops = np.minimum(stops, view.frame_stop)
+        length = np.minimum(length, (stops - frames + stride - 1) // stride)
+    return 1.0 - np.minimum(first, length) / np.maximum(length, 1)
+
+
 def _relation_status_priors(catalog, plan, horizon):
     result = {"task_complete": 0.0, "task_blocked": 0.0}
+    known_complete_mass = 0.0
     for intent, frames, weights, mass in zip(
         plan.intents, plan.frame_groups, plan.frame_weights, plan.group_weights, strict=True
     ):
@@ -740,23 +830,17 @@ def _relation_status_priors(catalog, plan, horizon):
                     else (local >= view.frame_start) & (local < view.frame_stop)
                 )
                 covered += mask
-                if view.status == "complete":
-                    fraction = np.ones(mask.sum())
-                elif view.completion_frame is not None:
-                    distance = np.maximum(0, view.completion_frame - local[mask])
-                    first = (
-                        distance + catalog.action_stride_dataset_frames - 1
-                    ) // catalog.action_stride_dataset_frames
-                    fraction = 1.0 - np.minimum(first, horizon) / horizon
-                else:
-                    fraction = np.zeros(mask.sum())
-                result["task_complete"] += float(np.dot(probabilities[mask], fraction))
+                if view.completion_source != 'unobserved':
+                    fraction = _complete_fraction(catalog, int(episode), view, local[mask], horizon)
+                    result['task_complete'] += float(np.dot(probabilities[mask], fraction))
+                    known_complete_mass += float(probabilities[mask].sum())
                 if view.status == "blocked":
                     result["task_blocked"] += float(probabilities[mask].sum())
             if not np.all(covered == 1):
                 raise ValueError(
                     "Relation sampling plan must identify exactly one view per frame/instruction"
                 )
+    result['task_complete'] /= max(known_complete_mass, 1e-12)
     return result
 
 
@@ -818,19 +902,9 @@ def semantic_view_matches_relation(
     if relation is None:
         return False
     requested_boundary = relation["completion_boundary"]
-    if requested_boundary == "none":
-        completion_matches = view.completion_frame is None
-    elif requested_boundary == "state_end":
-        completion_matches = view.completion_frame == state.frame_stop
-    elif requested_boundary == "goal_end":
-        completion_matches = (
-            view.completion_frame is not None
-            and state.frame_start < view.completion_frame <= state.frame_stop
-        )
-    elif requested_boundary == "future_goal_end":
-        completion_matches = view.completion_frame is not None and view.completion_frame > state.frame_stop
-    else:
-        raise ValueError(f"unsupported completion boundary: {requested_boundary}")
+    from lerobot.semantic_tasks import completion_boundary_matches
+    completion_matches=completion_boundary_matches(requested_boundary,state.frame_start,state.frame_stop,
+        view.completion_frame,source=view.completion_source,target_phase=view.completion_target_phase,state=state.phase)
     return (
         view.status == relation["status"]
         and view.action_supervision == relation["action_supervision"]
@@ -894,6 +968,9 @@ def apply_semantic_views_to_batch(
     tasks = list(batch.get("task", [""] * len(episode_values)))
     sampled_intents = batch.pop("semantic_sampling_intent", None)
     blocked = torch.zeros(actions.shape[:2], dtype=actions.dtype, device=actions.device)
+    from lerobot.action_supervision import MASK_KEY, COMPLETION_MASK_KEY
+    complete_excluded = torch.zeros_like(batch[ACTION][..., 15], dtype=torch.bool)
+    target_excluded = batch.get(MASK_KEY, torch.zeros_like(complete_excluded)).clone()
     counts = {"active": 0, "complete": 0, "blocked": 0, "hold": 0}
     semantic_names: list[str] = []
     for row, (episode, frame, sample) in enumerate(
@@ -930,6 +1007,11 @@ def apply_semantic_views_to_batch(
             else _choice_index(weights, digest[:8])
         )
         view = views[view_index]
+        if view.completion_source == 'unobserved':
+            complete_excluded[row, action_history_length:] = True
+        if int(episode) in catalog.action_supervision:
+            target_frames = int(frame) + torch.arange(actions.shape[1], device=actions.device) * catalog.action_stride_dataset_frames
+            target_excluded[row, action_history_length:] |= target_frames >= view.frame_stop
         semantic_names.append(f"{view.canonical_intent}/{view.status}")
         language_index = 0 if not randomize else int.from_bytes(digest[8:], "big") % len(view.instructions)
         tasks[row] = view.instructions[language_index]
@@ -961,6 +1043,9 @@ def apply_semantic_views_to_batch(
     batch["task"] = tasks
     batch[TASK_BLOCKED_KEY] = blocked
     batch["semantic_view_name"] = semantic_names
+    if catalog.action_supervision:
+        batch[MASK_KEY] = target_excluded
+        batch[COMPLETION_MASK_KEY] = complete_excluded
     return counts
 
 
@@ -983,6 +1068,7 @@ def semantic_status_priors(
         return _relation_status_priors(catalog, relation_sampling, action_horizon)
     group_expected: dict[tuple[str, str], dict[str, float]] = {}
     group_frames: dict[tuple[str, str], int] = {}
+    group_complete_mass: dict[tuple[str, str], float] = {}
     for episode, length in episode_lengths.items():
         if phases:
             segments = [segment for segment in catalog.segments.get(episode, ()) if segment.phase in phases]
@@ -1028,25 +1114,16 @@ def semantic_status_priors(
             if total <= 0:
                 raise ValueError(f"no enabled semantic view for episode={episode} frame={frame}")
             complete_mass = 0.0
+            known_mass = 0.0
             for view, weight in zip(views, weights, strict=True):
-                if view.status == "complete":
-                    positive_fraction = 1.0
-                elif view.completion_frame is not None:
-                    delta = view.completion_frame - frame
-                    first_positive = (
-                        0
-                        if delta <= 0
-                        else (delta + catalog.action_stride_dataset_frames - 1)
-                        // catalog.action_stride_dataset_frames
-                    )
-                    positive_fraction = (
-                        action_horizon - min(first_positive, action_horizon)
-                    ) / action_horizon
-                else:
-                    positive_fraction = 0.0
+                if view.completion_source == 'unobserved':
+                    continue
+                positive_fraction = _complete_fraction(catalog, episode, view, np.asarray([frame]), action_horizon)[0]
                 complete_mass += weight * positive_fraction
+                known_mass += weight
             accumulator = group_expected.setdefault(group, {"task_complete": 0.0, "task_blocked": 0.0})
             accumulator["task_complete"] += complete_mass / total
+            group_complete_mass[group] = group_complete_mass.get(group, 0.0) + known_mass / total
             accumulator["task_blocked"] += (
                 sum(weight for view, weight in zip(views, weights, strict=True) if view.status == "blocked")
                 / total
@@ -1056,7 +1133,8 @@ def semantic_status_priors(
         raise ValueError("semantic status priors require at least one physical frame")
     if not phases:
         frames = group_frames[("__all__", "__all__")]
-        return {name: value / frames for name, value in group_expected[("__all__", "__all__")].items()}
+        return {name: value / max(group_complete_mass[("__all__", "__all__")] if name=='task_complete' else frames, 1e-12)
+                for name, value in group_expected[("__all__", "__all__")].items()}
 
     configured_phase_weights = phase_weights or dict.fromkeys(phases, 1.0)
     phase_total = float(sum(configured_phase_weights.values()))
@@ -1067,6 +1145,7 @@ def semantic_status_priors(
             f"configured={sorted(source_weights)} available={sorted(available_sources)}"
         )
     result = {"task_complete": 0.0, "task_blocked": 0.0}
+    known_complete_mass = 0.0
     for phase in phases:
         groups = [group for group in group_frames if group[0] == phase]
         if source_weights:
@@ -1078,4 +1157,6 @@ def semantic_status_priors(
             group_weight = configured_phase_weights[phase] / phase_total * conditional_weight
             for name in result:
                 result[name] += group_weight * group_expected[group][name] / group_frames[group]
+            known_complete_mass += group_weight * group_complete_mass[group] / group_frames[group]
+    result['task_complete'] /= max(known_complete_mass, 1e-12)
     return result

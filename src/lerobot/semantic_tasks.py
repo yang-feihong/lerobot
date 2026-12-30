@@ -8,6 +8,35 @@ import math
 import re
 
 
+def completion_boundary_matches(requested, start, stop, completion, *, source='zero', target_phase=None, state=None):
+    """One matrix interpreter for planning and runtime, including missing truth.
+
+    An interrupted correction can still condition on its own/future goal, but
+    cannot assert a completion time. Its target phase declares that relation;
+    the complete channel itself remains masked.
+    """
+    if source=='unobserved':
+        if (completion is not None or not isinstance(target_phase,str) or not target_phase
+                or not isinstance(state,str) or not state):
+            raise ValueError('Unobserved completion requires an explicit target phase and no completion frame')
+        same=target_phase.rsplit('::',1)[-1]==state.rsplit('::',1)[-1]
+        if requested in {'goal_end','state_end'}:
+            return same
+        if requested=='future_goal_end':
+            return not same
+        if requested=='none':
+            return True
+    elif requested=='none':
+        return completion is None
+    elif requested=='state_end':
+        return completion==stop
+    elif requested=='goal_end':
+        return completion is not None and start<completion<=stop
+    elif requested=='future_goal_end':
+        return completion is not None and completion>stop
+    raise ValueError(f'Unsupported completion boundary: {requested}')
+
+
 def validate_task_namespaces(names):
     if (not isinstance(names, list)
             or any(not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name) for name in names)

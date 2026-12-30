@@ -146,6 +146,7 @@ def test_borrowed_frame_reader_keeps_image_state_history_and_targets_on_actual_c
     catalog, dataset, matrix, _, intent = fixture()
     indexed = with_stage_entry_lookback(catalog, dataset)
     reader = DatasetReader.__new__(DatasetReader)
+    reader.action_supervision = {}
     reader._random_history_sampling = reader._state_history_sampling = None
     reader._valid_frame_ranges = reader._semantic_catalog = None
     reader.delta_indices = {"base": [-1, 0], "wrist": [-1, 0], OBS_STATE: [-1, 0], ACTION: [0, 1, 2, 3]}

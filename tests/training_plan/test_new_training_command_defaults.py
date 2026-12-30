@@ -36,7 +36,8 @@ def test_direct_new_training_defaults_are_task_independent_and_valid(tmp_path, d
     result = dry_run(tmp_path, f"--dataset-repo-id=local/{dataset}")
     assert result.returncode == 0, result.stderr
     args = policy_arguments(result.stdout)
-    assert args["action_history_enabled"] == "true"
+    assert args["action_history_enabled"] == "false"
+    assert args["ee_reference_input_mode"] == "ee_reference_only_v1"
     assert args["ee_delta_reference"] == "previous_command"
     assert args["ee_supervision_source"] == "recorded_action"
     assert args["state_action_encoding"] == "continuous"
@@ -44,16 +45,19 @@ def test_direct_new_training_defaults_are_task_independent_and_valid(tmp_path, d
     assert args["history_pause_max_steps"] == "0"
     config = PI05Config(
         device="cpu",
-        action_history_enabled=True,
+        action_history_enabled=False,
+        ee_reference_input_mode=args["ee_reference_input_mode"],
         ee_delta_reference=args["ee_delta_reference"],
         state_action_encoding=args["state_action_encoding"],
         z1_action_representation=args["z1_action_representation"],
     )
-    assert config.action_history_enabled
+    assert not config.action_history_enabled
+    assert config.ee_reference_input_mode == "ee_reference_only_v1"
 
 
 def test_explicit_no_history_state_delta_remains_available(tmp_path):
-    result = dry_run(tmp_path, "--action-history-enabled=false", "--ee-delta-reference=current_state")
+    result = dry_run(tmp_path, "--action-history-enabled=false", "--ee-delta-reference=current_state",
+                     "--ee-reference-input-mode=legacy_history")
     assert result.returncode == 0, result.stderr
     args = policy_arguments(result.stdout)
     assert args["action_history_enabled"] == "false"
@@ -61,7 +65,7 @@ def test_explicit_no_history_state_delta_remains_available(tmp_path):
 
 
 def test_command_delta_without_history_still_fails(tmp_path):
-    result = dry_run(tmp_path, "--action-history-enabled=false")
+    result = dry_run(tmp_path, "--action-history-enabled=false", "--ee-reference-input-mode=legacy_history")
     assert result.returncode != 0
     assert "requires action history" in result.stderr
 
@@ -80,19 +84,21 @@ def test_resume_does_not_pass_fresh_history_or_reference_defaults(tmp_path):
     assert "ee_delta_reference" not in args
     assert "state_action_encoding" not in args
     assert "ee_supervision_source" not in args
+    assert "ee_reference_input_mode" not in args
     assert f"--config_path={saved}" in shlex.split(result.stdout)
     assert saved.read_text() == original
 
 
 def test_plan_environment_and_missing_variable_fallbacks_agree():
     result = subprocess.run(
-        ["bash", "-c", 'source "$1"; printf "%s %s %s" "$ACTION_HISTORY_ENABLED" "$EE_DELTA_REFERENCE" "$EE_SUPERVISION_SOURCE"',
+        ["bash", "-c", 'source "$1"; printf "%s %s %s %s" "$ACTION_HISTORY_ENABLED" "$EE_DELTA_REFERENCE" "$EE_SUPERVISION_SOURCE" "$EE_REFERENCE_INPUT_MODE"',
          "bash", str(ROOT / "training_plan/.env")],
         text=True, capture_output=True, check=True,
     )
-    assert result.stdout == "true previous_command recorded_action"
+    assert result.stdout == "false previous_command recorded_action ee_reference_only_v1"
     launch = (ROOT / "training_plan/launch.sh").read_text()
-    assert '--action-history-enabled="${ACTION_HISTORY_ENABLED:-true}"' in launch
+    assert '--action-history-enabled="${ACTION_HISTORY_ENABLED:-false}"' in launch
+    assert '--ee-reference-input-mode="${EE_REFERENCE_INPUT_MODE:-ee_reference_only_v1}"' in launch
     assert '--ee-delta-reference="${EE_DELTA_REFERENCE:-previous_command}"' in launch
     assert '--ee-supervision-source="${EE_SUPERVISION_SOURCE:-recorded_action}"' in launch
 

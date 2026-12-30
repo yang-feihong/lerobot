@@ -95,6 +95,9 @@ class DatasetReader:
         """
         self._meta = meta
         self.root = root
+        from lerobot.action_supervision import load_action_supervision
+
+        self.action_supervision = load_action_supervision(root)
         self.episodes = episodes
         self._tolerance_s = tolerance_s
         self._video_backend = video_backend
@@ -318,6 +321,31 @@ class DatasetReader:
             # Eligibility has proved that any target beyond this physical
             # component is a generated semantic hold, never an expert action.
             query_indices[ACTION] = [min(index, valid_stop - 1) for index in query_indices[ACTION]]
+        supervision_padding = {}
+        if self.action_supervision and ACTION in delta_indices:
+            from lerobot.action_supervision import MASK_KEY
+
+            supervision_padding[MASK_KEY] = torch.zeros(len(delta_indices[ACTION]), dtype=torch.bool)
+        if ep_idx in self.action_supervision:
+            from lerobot.action_supervision import MASK_KEY
+
+            supervision = self.action_supervision[ep_idx]
+            if supervision.frames != ep_end - ep_start:
+                raise ValueError(f"Action supervision length mismatch: episode {ep_idx}")
+            stop = supervision.stop(abs_idx - ep_start)
+            if stop is None:
+                raise ValueError(f"Sample anchor is not an expert command: {ep_idx}, {abs_idx}")
+            offsets = delta_indices[ACTION]
+            # Past actions are factual context. Future targets stop at the first
+            # source gap; a later expert run is sampled independently.
+            supervision_padding[MASK_KEY] = torch.tensor(
+                [delta >= 0 and abs_idx + delta >= ep_start + stop for delta in offsets],
+                dtype=torch.bool,
+            )
+            query_indices[ACTION] = [
+                min(index, ep_start + stop - 1) if delta >= 0 else index
+                for index, delta in zip(query_indices[ACTION], offsets, strict=True)
+            ]
         if any(
             index < valid_start or index >= valid_stop
             for indices in query_indices.values()
@@ -332,7 +360,7 @@ class DatasetReader:
         }
         if history_state_pad is not None:
             padding["observation.state_is_pad"] |= history_state_pad
-        return query_indices, {**padding, **history_metadata}
+        return query_indices, {**padding, **history_metadata, **supervision_padding}
 
     def _get_query_timestamps(
         self,

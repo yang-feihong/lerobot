@@ -79,7 +79,7 @@ def test_view_selection_never_reintroduces_excluded_enter_pair(data):
         assert batch['action'][0, :, 15].tolist() == [1, 1, 1, 1]
     batch = {'episode_index': torch.tensor([0]), 'frame_index': torch.tensor([0]),
              'action': torch.from_numpy(actions[:4].copy()).unsqueeze(0)}
-    with pytest.raises(ValueError, match='excluded incomplete static start'):
+    with pytest.raises(ValueError, match='no enabled state-instruction relation'):
         apply_semantic_views_to_batch(batch, filtered, step=0, seed=0, randomize=False)
 
 

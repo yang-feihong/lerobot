@@ -842,6 +842,9 @@ def prepare_semantic_sampling_catalog(catalog, dataset, cfg):
     """Index identical entry/temporal/static eligibility rules on disjoint splits."""
     if catalog is None:
         return None
+    from dataclasses import replace
+    if catalog.action_supervision and cfg.policy.type == 'pi05' and cfg.policy.z1_action_representation == 'ee_delta':
+        catalog = replace(catalog, minimum_action_span=round(dataset.meta.fps/cfg.policy.control_frequency_hz))
     if cfg.dataset.semantic_state_instruction_matrix:
         catalog = with_stage_entry_lookback(
             catalog, dataset, phases=cfg.dataset.semantic_state_instruction_matrix
@@ -985,6 +988,18 @@ def make_offline_sampler(cfg, dataset, semantic_views, relation_sampling, capped
                     for name, weight in zip(semantic_group_names, semantic_group_weights, strict=True)
                 ),
             )
+    if semantic_eligible_frames is None and dataset.reader.action_supervision:
+        # The ordinary sampler also supports intervention-only datasets without
+        # semantic balancing. Never sample model anchors and mask them later.
+        semantic_eligible_frames = []
+        for episode in dataset.episodes or range(dataset.meta.total_episodes):
+            start = int(dataset.meta.episodes[episode]['dataset_from_index'])
+            stop = int(dataset.meta.episodes[episode]['dataset_to_index'])
+            scope = dataset.reader.action_supervision.get(episode)
+            ranges = ((0, stop-start),) if scope is None else scope.ranges
+            minimum_span = (round(dataset.meta.fps / active_cfg.control_frequency_hz)
+                if scope is not None and active_cfg.type == 'pi05' and active_cfg.z1_action_representation == 'ee_delta' else 0)
+            semantic_eligible_frames.extend(start+frame for left,right in ranges for frame in range(left,right-minimum_span))
     if cfg.dataset_mixture_sampling.enabled:
         mixture_sources = load_dataset_mixture_manifest(
             cfg.dataset_mixture_sampling.manifest_path,

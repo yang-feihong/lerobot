@@ -403,9 +403,9 @@ expected = {
     "dataset.root": fork_mode
     or same_release_root(dataset.get("root"), sys.argv[2])
     or (adopt_semantics and saved_semantics_are_empty),
-    "dataset.semantic_phases": dataset.get("semantic_phases") == expected_phases
+    "dataset.semantic_phases": fork_mode or dataset.get("semantic_phases") == expected_phases
     or (adopt_semantics and saved_semantics_are_empty),
-    "dataset.semantic_phase_weights": dataset.get("semantic_phase_weights") == expected_phase_weights
+    "dataset.semantic_phase_weights": fork_mode or dataset.get("semantic_phase_weights") == expected_phase_weights
     or (adopt_semantics and saved_semantics_are_empty),
     # Changed relation details require the existing explicit objective update;
     # adding instructions additionally requires a reviewed task-level opt-in.

@@ -30,7 +30,7 @@ from lerobot.data_domains import (
     validate_domain_weights,
     validate_instruction_domain_weights,
 )
-from lerobot.semantic_tasks import compile_task_preset, namespace_semantic_payload, validate_task_matrix
+from lerobot.semantic_tasks import compile_task_preset, namespace_semantic_payload, validate_task_matrix,completion_boundary_matches
 
 
 def _load_json(path: Path) -> dict[str, Any]:
@@ -340,6 +340,8 @@ def validate_sidecar(payload: dict[str, Any], task_id: str, sidecar_path: Path) 
     episodes = sidecar.get("episodes")
     if not isinstance(intents, dict) or not isinstance(episodes, dict):
         raise ValueError("semantic-view sidecar requires intents and episodes")
+    from lerobot.action_supervision import load_action_supervision
+    supervision=load_action_supervision(sidecar_path.parent.parent)
 
     selected_states = set(state_weights(payload, task_id))
     allowed = {
@@ -379,6 +381,8 @@ def validate_sidecar(payload: dict[str, Any], task_id: str, sidecar_path: Path) 
             enabled: list[tuple[int, int, tuple[str, str, str, str]]] = []
             boundaries = {start, stop}
             for view in views:
+                if view.get('completion_source')=='unobserved' and int(episode_key) not in supervision:
+                    raise ValueError('Unobserved expert completion lacks source-supervision evidence')
                 view_start = start if view.get("frame_start") is None else int(view["frame_start"])
                 view_stop = stop if view.get("frame_stop") is None else int(view["frame_stop"])
                 overlap_start = max(start, view_start)
@@ -399,20 +403,9 @@ def validate_sidecar(payload: dict[str, Any], task_id: str, sidecar_path: Path) 
                     relation
                     for relation in allowed[state]
                     if relation[:3] == relation_prefix
-                    and (
-                        (relation[3] == "none" and completion_frame is None)
-                        or (relation[3] == "state_end" and completion_frame == stop)
-                        or (
-                            relation[3] == "goal_end"
-                            and completion_frame is not None
-                            and start < int(completion_frame) <= stop
-                        )
-                        or (
-                            relation[3] == "future_goal_end"
-                            and completion_frame is not None
-                            and int(completion_frame) > stop
-                        )
-                    )
+                    and completion_boundary_matches(relation[3],start,stop,completion_frame,
+                        source=view.get('completion_source','zero'),
+                        target_phase=view.get('completion_target_phase'),state=state)
                 ]
                 if len(matching_relations) != 1:
                     if relation_prefix[0] in matrix[state]:

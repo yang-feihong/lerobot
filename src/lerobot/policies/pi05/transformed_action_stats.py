@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,7 @@ from lerobot.datasets.semantic_views import (
     semantic_sample_views,
     semantic_sampling_start,
 )
+from lerobot.action_supervision import SIDECAR, load_action_supervision
 from lerobot.utils.constants import ACTION, OBS_STATE
 
 from .action_history import command_reference_anchor
@@ -264,6 +266,10 @@ def is_task_status_schema_extension(saved: dict[str, Any], measured: dict[str, A
 
 
 def validate_transformed_action_stats(payload: dict[str, Any], dataset, config) -> None:
+    path = Path(dataset.root) / SIDECAR
+    supervision_hash = hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+    if payload['dataset'].get('action_supervision_sha256') != supervision_hash:
+        raise ValueError('Transformed statistics expert supervision changed')
     dataset_record = payload["dataset"]
     expected_dataset = {
         "num_frames": int(dataset.num_frames),
@@ -445,6 +451,7 @@ def compute_transformed_action_stats(
     if config.action_dt_seconds is None or config.control_frequency_hz is None:
         raise ValueError("PI0.5 action timing must be resolved before transformed statistics are computed")
     dataset_fps = float(dataset.meta.fps)
+    action_supervision = load_action_supervision(dataset.root)
     stride_float = dataset_fps / float(config.control_frequency_hz)
     stride = round(stride_float)
     if stride < 1 or abs(stride - stride_float) > 1e-6:
@@ -534,10 +541,13 @@ def compute_transformed_action_stats(
             starts.append(selected_starts)
         return torch.cat(chunks), np.concatenate(starts)
 
-    def accumulate(transformed: torch.Tensor, ee_valid: torch.Tensor) -> None:
+    def accumulate(transformed: torch.Tensor, ee_valid: torch.Tensor, target_valid=None) -> None:
         nonlocal total_transitions, ee_valid_transitions
         transformed_np = transformed.reshape(-1, transformed.shape[-1]).numpy()
         ee_valid_np = ee_valid.reshape(-1).numpy()
+        if target_valid is not None:
+            keep = target_valid.reshape(-1).numpy()
+            transformed_np, ee_valid_np = transformed_np[keep], ee_valid_np[keep]
         total_transitions += len(transformed_np)
         ee_valid_transitions += int(ee_valid_np.sum())
         for index in range(len(action_names)):
@@ -568,10 +578,11 @@ def compute_transformed_action_stats(
             config.b2_action_representation == "pose_delta"
             or config.z1_action_representation == "ee_state_delta"
         )
+        supervision = action_supervision.get(episode_index)
         if needs_full_chunk:
             action_count = config.chunk_size + int(config.z1_action_representation == "ee_delta")
             last_offset = (action_count - 1) * stride
-            num_starts = len(actions_np) - last_offset
+            num_starts = len(actions_np) if supervision is not None else len(actions_np) - last_offset
             if num_starts <= 0:
                 continue
             eligible_starts = (
@@ -586,13 +597,24 @@ def compute_transformed_action_stats(
                 if semantic_views is not None
                 else np.arange(num_starts, dtype=np.int64)
             )
+            if supervision is not None:
+                eligible_starts = np.asarray([frame for frame in eligible_starts
+                    if supervision.stop(int(frame)) is not None], dtype=np.int64)
             if not len(eligible_starts):
                 continue
             offsets = np.arange(action_count, dtype=np.int64) * stride
             for batch_start in range(0, len(eligible_starts), 2048):
                 starts = eligible_starts[batch_start : batch_start + 2048]
-                raw = torch.from_numpy(actions_np[starts[:, None] + offsets[None, :]])
+                indices = starts[:, None] + offsets[None, :]
+                if supervision is not None:
+                    stops = np.asarray([supervision.stop(int(frame)) for frame in starts])
+                    indices = np.minimum(indices, stops[:, None]-1)
+                raw = torch.from_numpy(actions_np[indices])
                 raw, starts = apply_semantics(raw, episode_index, starts)
+                is_pad = None
+                if supervision is not None:
+                    stops = np.asarray([supervision.stop(int(frame)) for frame in starts])
+                    is_pad = torch.from_numpy(starts[:, None]+offsets[None, :] >= stops[:, None])
                 raw = select_dataset_action_supervision(raw, source=config.ee_supervision_source)
                 ee_state_anchor = None
                 if config.z1_action_representation == "ee_state_delta":
@@ -620,20 +642,25 @@ def compute_transformed_action_stats(
                 transformed = encode_b2_action_chunk(
                     raw,
                     dt=float(config.action_dt_seconds),
+                    is_pad=is_pad,
                     ee_state_anchor=ee_state_anchor,
                     **schema,
                 )
                 valid = ee_delta_sample_validity(
                     raw,
-                    None,
+                    is_pad,
                     representation=config.z1_action_representation,
                     supervision_mode=config.ee_delta_supervision_mode,
                 )
-                accumulate(transformed, valid)
+                target_valid = None if is_pad is None else ~is_pad
+                if target_valid is not None and config.z1_action_representation == 'ee_delta':
+                    target_valid = target_valid[:, :-1] & target_valid[:, 1:]
+                accumulate(transformed, valid, target_valid)
             continue
         source = torch.from_numpy(actions_np[:-stride])
         target = torch.from_numpy(actions_np[stride:])
         pairs = torch.stack((source, target), dim=1)
+        starts = np.arange(len(pairs), dtype=np.int64)
         if semantic_views is not None:
             starts = _semantic_start_frames(
                 semantic_views,
@@ -647,6 +674,12 @@ def compute_transformed_action_stats(
                 continue
             pairs = pairs[torch.from_numpy(starts)]
             pairs, starts = apply_semantics(pairs, episode_index, starts)
+        if supervision is not None:
+            keep = np.asarray([supervision.stop(int(frame)) is not None
+                and frame+stride < supervision.stop(int(frame)) for frame in starts])
+            if not keep.any():
+                continue
+            pairs = pairs[torch.from_numpy(keep)]
         pairs = select_dataset_action_supervision(
             pairs,
             source=config.ee_supervision_source,
@@ -700,6 +733,8 @@ def compute_transformed_action_stats(
         "format": "lerobot.pi05.transformed_action_stats",
         "version": 1,
         "dataset": {
+            **({'action_supervision_sha256': hashlib.sha256((Path(dataset.root)/SIDECAR).read_bytes()).hexdigest()}
+               if (Path(dataset.root)/SIDECAR).exists() else {}),
             **({"command_reference_mounts_sha256": reference_geometry.metadata_sha256}
                if reference_geometry is not None else {}),
             **({"ee_frames_sha256": dataset.reader.ee_frame_adapter.metadata_sha256}

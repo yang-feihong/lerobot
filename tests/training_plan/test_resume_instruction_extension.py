@@ -95,3 +95,27 @@ def test_same_run_instruction_extension_requires_opt_in_and_keeps_old_contracts(
     assert (result.returncode == 0) == (allow and change == "add"), result.stderr
     if result.returncode:
         assert "checkpoint configuration mismatch" in result.stderr
+
+
+@pytest.mark.parametrize("mode,allowed", [("resume-dry-run", False), ("fork-dry-run", True)])
+def test_only_explicit_fork_can_add_a_task_and_rebalance_states(tmp_path, mode, allowed):
+    old = copy.deepcopy(PRESETS["three_stage_joint"])
+    new = copy.deepcopy(PRESETS["three_stage_plus_full"])
+    new["state_weights"]["external_object_placement"] = 1.0
+    new["state_instruction_matrix"]["external_object_placement"] = copy.deepcopy(
+        PRESETS["external_placement"]["state_instruction_matrix"]["external_object_placement"])
+    config = tmp_path / "train_config.json"
+    config.write_text(json.dumps({"wandb": {"run_id": "old-run"}, "policy": PROFILE["policy"],
+        "dataset": {"root": "/data/old", "semantic_phases": list(old["state_weights"]),
+                    "semantic_phase_weights": old["state_weights"],
+                    "semantic_state_instruction_matrix": old["state_instruction_matrix"]}}))
+    args = [str(config), "/data/new", json.dumps(list(new["state_weights"])),
+            json.dumps(new["state_weights"]), json.dumps(new["state_instruction_matrix"]),
+            "full_mem", "pose_delta", "ee_state_delta", "true", "false", mode, "false",
+            "1", "6", "0.5", "true", "0.15", "0.05", "0.25", "1.0", "false",
+            *[PROFILE["policy"][k] for k in ("policy_base_artifact_id", "policy_base_sha256",
+                "mem_vit_artifact_id", "mem_vit_sha256", "policy_tokenizer_artifact_id",
+                "policy_tokenizer_sha256")], "false", "{}", "{}", "[]", "{}"]
+    result = subprocess.run([sys.executable, "-", *args], input=VALIDATOR, text=True,
+                            capture_output=True, env={**os.environ, "PYTHONPATH": str(PLAN)})
+    assert (result.returncode == 0) is allowed, result.stderr

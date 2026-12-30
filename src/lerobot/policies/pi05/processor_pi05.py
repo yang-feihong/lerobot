@@ -264,6 +264,12 @@ class Pi05SplitActionHistoryProcessorStep(ProcessorStep):
                 new_transition[TransitionKey.OBSERVATION] = observations
             complementary[f"{OBS_ACTION_HISTORY}_feature_is_pad"] = feature_pad
         pad_key = f"{ACTION}_is_pad"
+        from lerobot.action_supervision import MASK_KEY, COMPLETION_MASK_KEY
+
+        if MASK_KEY in complementary:
+            complementary[MASK_KEY] = complementary[MASK_KEY][..., self.history_length :]
+        if COMPLETION_MASK_KEY in complementary:
+            complementary[COMPLETION_MASK_KEY] = complementary[COMPLETION_MASK_KEY][..., self.history_length :]
         if pad_key in complementary:
             combined_pad = complementary[pad_key]
             if self.history_length:
@@ -416,6 +422,15 @@ class Pi05ActionRepresentationProcessorStep(ProcessorStep):
                 action, is_pad = self._terminal_static_padding(action, is_pad)
                 complementary[pad_key] = is_pad
                 new_transition[TransitionKey.COMPLEMENTARY_DATA] = complementary
+            from lerobot.action_supervision import MASK_KEY
+
+            if MASK_KEY in complementary:
+                # Ownership exclusion is not terminal padding: generated static
+                # tails must never re-enable model/handoff supervision.
+                excluded = complementary[MASK_KEY].bool()
+                is_pad = excluded if is_pad is None else is_pad.bool() | excluded
+                complementary[pad_key] = is_pad
+                new_transition[TransitionKey.COMPLEMENTARY_DATA] = complementary
             action = select_dataset_action_supervision(
                 action,
                 source=self.ee_supervision_source,
@@ -506,6 +521,13 @@ class Pi05ActionRepresentationProcessorStep(ProcessorStep):
                 )
                 if is_pad is not None and self.z1_representation == "ee_delta":
                     complementary[f"{ACTION}_is_pad"] = is_pad[..., :-1] | is_pad[..., 1:]
+                    if MASK_KEY in complementary:
+                        excluded = complementary[MASK_KEY]
+                        complementary[MASK_KEY] = excluded[..., :-1] | excluded[..., 1:]
+                if self.z1_representation == 'ee_delta':
+                    from lerobot.action_supervision import COMPLETION_MASK_KEY
+                    if COMPLETION_MASK_KEY in complementary:
+                        complementary[COMPLETION_MASK_KEY] = complementary[COMPLETION_MASK_KEY][..., :-1]
                 new_transition[TransitionKey.COMPLEMENTARY_DATA] = complementary
         new_transition[TransitionKey.ACTION] = transformed
         return new_transition

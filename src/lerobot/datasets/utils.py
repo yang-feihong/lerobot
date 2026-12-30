@@ -133,6 +133,7 @@ class DatasetInfo:
     robot_type: str | None = None
     splits: dict[str, str] = field(default_factory=dict)
     semantic_type: str | None = None
+    action_supervision: str | None = None
     # OpenAI-style tool schemas declared by the dataset. ``None`` means the
     # dataset doesn't declare any — readers fall back to ``DEFAULT_TOOLS``.
     tools: list[dict] | None = None
@@ -168,6 +169,8 @@ class DatasetInfo:
             d.pop("tools", None)
         if d.get("semantic_type") is None:
             d.pop("semantic_type", None)
+        if d.get("action_supervision") is None:
+            d.pop("action_supervision", None)
         return d
 
     @classmethod

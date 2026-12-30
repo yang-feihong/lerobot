@@ -5,6 +5,7 @@ consume an immutable release; it never guesses a cleaned path or sidecar name.
 """
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 FORMAT = "b2_z1.training_release"
@@ -44,10 +45,15 @@ def asset_identity(root):
     root = Path(root)
     files = sorted(p for folder in ("data", "meta") for p in (root/folder).rglob("*")
                    if p.is_file() and str(p.relative_to(root)) != RECEIPT)
-    provenance = root/"diagnostics/conversion_manifest.json"
-    if provenance.is_file():
-        files.append(provenance)
-    return {"files": {str(p.relative_to(root)): sha256(p) for p in files},
+    for relative in ("diagnostics/conversion_manifest.json", "diagnostics/mount_metadata_revision.json"):
+        provenance = root/relative
+        if provenance.is_file():
+            files.append(provenance)
+    # Keep the exact canonical file order and SHA256 algorithm. Bounded I/O
+    # concurrency avoids serial mechanical-disk waits without weakening checks.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        file_hashes = dict(zip((str(p.relative_to(root)) for p in files), pool.map(sha256, files)))
+    return {"files": file_hashes,
             "videos": {str(p.relative_to(root)): p.stat().st_size
                        for p in sorted((root/"videos").rglob("*.mp4"))}}
 

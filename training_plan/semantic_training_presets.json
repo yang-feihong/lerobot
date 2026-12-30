@@ -2,6 +2,23 @@
   "format": "lerobot.semantic_training_presets",
   "version": 1,
   "presets": {
+    "five_task_balanced": {
+      "task_groups": {
+        "push_door": {"weight": 1.0, "training_preset": "three_stage_plus_full"},
+        "pull_door": {"weight": 1.0, "training_preset": "pull_joint_plus_full"},
+        "bin_grasp": {"weight": 1.0, "training_preset": "grasp"},
+        "external_grasp": {"weight": 1.0, "training_preset": "external_grasp_joint_plus_full"},
+        "external_placement": {"weight": 1.0, "training_preset": "external_placement"}
+      }
+    },
+    "external_placement": {
+      "state_weights": {"external_object_placement": 1.0},
+      "state_instruction_matrix": {
+        "external_object_placement": {
+          "external_object_placement": {"status": "active", "action_supervision": "demonstrated", "completion_boundary": "goal_end"}
+        }
+      }
+    },
     "four_task_balanced": {
       "task_groups": {
         "push_door": {"weight": 1.0, "training_preset": "three_stage_plus_full"},

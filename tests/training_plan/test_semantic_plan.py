@@ -33,6 +33,60 @@ def test_four_task_preset_resolves_through_formal_plan_and_request(tmp_path, mon
                    if state.startswith(task + '::')) == pytest.approx(1.)
 
 
+def test_five_task_preset_balances_tasks_and_six_pull_cells(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "training_plan"))
+    from resolve_dataset import request_for_job
+
+    jobs = {"format": "lerobot.training_jobs", "version": 1, "jobs": {
+        "joint": {"data_recipe": "all_real_tasks", "training_preset": "five_task_balanced",
+                  "domain_weights": {"real": 1},
+                  "resources": {"node": "f", "gpu_ids": list(range(8)), "main_process_port": 29999}}}}
+    path = tmp_path / "jobs.json"
+    path.write_text(json.dumps(jobs))
+    plan = semantic_plan.load_plan(PRESETS_PATH, path)
+    request = request_for_job(plan, "joint")
+    counts = {"push_door": 6, "pull_door": 6, "bin_grasp": 1,
+              "external_grasp": 4, "external_placement": 1}
+    assert set(request["task_namespaces"]) == set(counts)
+    matrix, weights = request["state_instruction_matrix"], request["state_weights"]
+    for task, count in counts.items():
+        cells = [weights[state] for state, row in matrix.items()
+                 if state.startswith(task + "::") for _ in row]
+        assert len(cells) == count
+        assert cells == pytest.approx([1 / count] * count)
+        assert sum(cells) / sum(weights[s] * len(row) for s, row in matrix.items()) == pytest.approx(0.2)
+    pull = {s.removeprefix("pull_door::"): {
+        intent.removeprefix("pull_door::"): relation for intent, relation in row.items()}
+        for s, row in matrix.items() if s.startswith("pull_door::")}
+    push = {s.removeprefix("push_door::"): {
+        intent.removeprefix("push_door::"): relation for intent, relation in row.items()}
+        for s, row in matrix.items() if s.startswith("push_door::")}
+    assert pull == push
+    assert semantic_plan.domain_weights(plan, "joint") == {"real": 1}
+
+
+def test_five_task_resume_job_explicitly_maps_full_pull_and_placement(monkeypatch):
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "src"))
+    from lerobot.semantic_tasks import namespace_semantic_payload
+
+    jobs = REPO_ROOT / "training_plan/all_real_five_task_200k_250k_jobs.json"
+    plan = semantic_plan.load_plan(PRESETS_PATH, jobs)
+    task = next(iter(json.loads(jobs.read_text())["jobs"]))
+    groups = semantic_plan.task_source_groups(plan, task)
+    names = semantic_plan.task_namespaces(plan, task)
+    assert "full_pull_door_episode" in groups["pull_door"]
+    assert groups["external_placement"] == ["external_object_placement"]
+    episodes = {}
+    expected = {}
+    for family, sources in groups.items():
+        for source in sources:
+            key = str(len(episodes))
+            expected[key] = family
+            episodes[key] = {"segments": [{"phase": "sample", "source_group": source}], "views": []}
+    projected = namespace_semantic_payload({"episodes": episodes, "intents": {}}, names, groups)
+    assert {k: v["task_family"] for k, v in projected["episodes"].items()} == expected
+
+
 def test_initialization_statistics_do_not_change_dataset_request(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(REPO_ROOT / 'training_plan'))
     from resolve_dataset import request_for_job
